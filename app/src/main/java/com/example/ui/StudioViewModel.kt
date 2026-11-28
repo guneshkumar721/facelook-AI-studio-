@@ -1,0 +1,400 @@
+package com.example.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.FaceLookVisionApp
+import com.example.data.local.GenerationJobEntity
+import com.example.data.local.ModelVersionEntity
+import com.example.data.local.ProjectEntity
+import com.example.data.local.SceneEntity
+import com.example.data.local.TrainingJobEntity
+import com.example.data.model.AmbientSoundPreset
+import com.example.data.model.AspectRatioPreset
+import com.example.data.model.CameraMotionPreset
+import com.example.data.model.ColorGradePreset
+import com.example.data.model.ExportValidationResult
+import com.example.data.model.FpsPreset
+import com.example.data.model.HardwareCapabilities
+import com.example.data.model.ProjectMode
+import com.example.data.model.ResolutionPreset
+import com.example.data.model.VisualStylePreset
+import com.example.data.model.VoiceLanguage
+import com.example.data.preferences.StudioSettings
+import com.example.data.remote.WorkerHealthResponse
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as FaceLookVisionApp
+    private val repo = app.repository
+
+    val projects: StateFlow<List<ProjectEntity>> = repo.allProjects
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val recentJobs: StateFlow<List<GenerationJobEntity>> = repo.recentJobs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val models: StateFlow<List<ModelVersionEntity>> = repo.models
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val trainingJobs: StateFlow<List<TrainingJobEntity>> = repo.trainingJobs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<StudioSettings> = repo.studioSettings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StudioSettings())
+
+    private val _activeProjectId = MutableStateFlow<String?>(null)
+    val activeProjectId: StateFlow<String?> = _activeProjectId.asStateFlow()
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeProject: StateFlow<ProjectEntity?> = _activeProjectId
+        .flatMapLatest { pid -> if (pid == null) flowOf(null) else repo.observeProject(pid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val activeScenes: StateFlow<List<SceneEntity>> = _activeProjectId
+        .flatMapLatest { pid -> if (pid == null) flowOf(emptyList()) else repo.observeScenes(pid) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _hardwareCaps = MutableStateFlow(repo.probeHardware())
+    val hardwareCaps: StateFlow<HardwareCapabilities> = _hardwareCaps.asStateFlow()
+
+    private val _usedStorageBytes = MutableStateFlow(repo.getUsedStorageBytes())
+    val usedStorageBytes: StateFlow<Long> = _usedStorageBytes.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _workerHealth = MutableStateFlow<WorkerHealthResponse?>(null)
+    val workerHealth: StateFlow<WorkerHealthResponse?> = _workerHealth.asStateFlow()
+
+    private val _workerJobState = MutableStateFlow<com.example.data.remote.WorkerJobStatusResponse?>(null)
+    val workerJobState: StateFlow<com.example.data.remote.WorkerJobStatusResponse?> = _workerJobState.asStateFlow()
+
+    private val _lastExportValidation = MutableStateFlow<ExportValidationResult?>(null)
+    val lastExportValidation: StateFlow<ExportValidationResult?> = _lastExportValidation.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val pauseRequested = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
+    private var activeSynthJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            repo.ensureSeededModels()
+            repo.recoverInterruptedProjects()
+        }
+    }
+
+    fun selectProject(projectId: String) {
+        _activeProjectId.value = projectId
+        _lastExportValidation.value = null
+    }
+
+    fun clearBanner() {
+        _statusBanner.value = null
+    }
+
+    fun refreshTelemetry() {
+        _hardwareCaps.value = repo.probeHardware()
+        _usedStorageBytes.value = repo.getUsedStorageBytes()
+    }
+
+    fun createProjectAndStoryboard(
+        title: String,
+        prompt: String,
+        mode: ProjectMode,
+        targetMinutes: Int,
+        sceneDurationSec: Int,
+        resolution: ResolutionPreset,
+        aspectRatio: AspectRatioPreset,
+        visualStyle: VisualStylePreset,
+        voiceLanguage: VoiceLanguage,
+        musicMood: String,
+        referenceImageUri: String?,
+        cameraMotion: CameraMotionPreset?,
+        fps: FpsPreset = FpsPreset.FPS_24,
+        colorGrade: ColorGradePreset = ColorGradePreset.TEAL_ORANGE,
+        ambientSound: AmbientSoundPreset = AmbientSoundPreset.MOUNTAIN_WIND,
+        onCreated: (String) -> Unit
+    ) {
+        if (prompt.isBlank()) {
+            _statusBanner.value = "Please enter a prompt before generating a storyboard."
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val id = repo.createProjectWithStoryboard(
+                    title = title,
+                    prompt = prompt,
+                    mode = mode,
+                    targetMinutes = targetMinutes,
+                    sceneDurationSec = sceneDurationSec,
+                    resolution = resolution,
+                    aspectRatio = aspectRatio,
+                    visualStyle = visualStyle.label,
+                    voiceLanguage = voiceLanguage,
+                    musicMood = musicMood,
+                    referenceImageUri = referenceImageUri,
+                    preferredCamera = cameraMotion,
+                    fps = fps,
+                    colorGrade = colorGrade,
+                    ambientSound = ambientSound
+                )
+                _activeProjectId.value = id
+                _statusBanner.value = "Storyboard created via FL-Scene Intelligence (${fps.fps} FPS, ${resolution.label})."
+                refreshTelemetry()
+                onCreated(id)
+            } catch (t: Throwable) {
+                _statusBanner.value = "Storyboard error: ${t.message}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun updateScene(scene: SceneEntity, prompt: String, subtitle: String, camera: CameraMotionPreset) {
+        viewModelScope.launch {
+            repo.updateScenePromptAndSubtitle(scene, prompt, subtitle, camera)
+            _statusBanner.value = "Updated ${scene.title}."
+        }
+    }
+
+    fun createAndAutoGenerateFilm(
+        title: String,
+        prompt: String,
+        mode: ProjectMode,
+        targetMinutes: Int,
+        sceneDurationSec: Int,
+        resolution: ResolutionPreset,
+        aspectRatio: AspectRatioPreset,
+        visualStyle: VisualStylePreset,
+        voiceLanguage: VoiceLanguage,
+        musicMood: String,
+        referenceImageUri: String?,
+        cameraMotion: CameraMotionPreset?,
+        fps: FpsPreset = FpsPreset.FPS_24,
+        colorGrade: ColorGradePreset = ColorGradePreset.TEAL_ORANGE,
+        ambientSound: AmbientSoundPreset = AmbientSoundPreset.MOUNTAIN_WIND,
+        onCreated: (String) -> Unit
+    ) {
+        if (prompt.isBlank()) {
+            _statusBanner.value = "Please enter a prompt to generate a film."
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val id = repo.createProjectWithStoryboard(
+                    title = title,
+                    prompt = prompt,
+                    mode = mode,
+                    targetMinutes = targetMinutes,
+                    sceneDurationSec = sceneDurationSec,
+                    resolution = resolution,
+                    aspectRatio = aspectRatio,
+                    visualStyle = visualStyle.label,
+                    voiceLanguage = voiceLanguage,
+                    musicMood = musicMood,
+                    referenceImageUri = referenceImageUri,
+                    preferredCamera = cameraMotion,
+                    fps = fps,
+                    colorGrade = colorGrade,
+                    ambientSound = ambientSound
+                )
+                _activeProjectId.value = id
+                refreshTelemetry()
+                onCreated(id)
+                _isBusy.value = false
+                startUnifiedFilm(id)
+            } catch (t: Throwable) {
+                _statusBanner.value = "Generation setup error: ${t.message}"
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun startUnifiedFilm(projectId: String) {
+        if (activeSynthJob?.isActive == true) return
+        pauseRequested.set(false)
+        cancelRequested.set(false)
+        activeSynthJob = viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.runUnifiedPipeline(
+                    projectId = projectId,
+                    shouldPause = { pauseRequested.get() },
+                    shouldCancel = { cancelRequested.get() },
+                    onWorkerUpdate = { _workerJobState.value = it }
+                ).onSuccess { validation ->
+                    _lastExportValidation.value = validation
+                    _statusBanner.value = "Film Ready: ${validation.message}"
+                    refreshTelemetry()
+                }.onFailure { err ->
+                    _statusBanner.value = err.message ?: "Generation stopped"
+                    refreshTelemetry()
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun startOrResumeSynthesis(projectId: String, singleSceneId: String? = null) {
+        if (activeSynthJob?.isActive == true) return
+        pauseRequested.set(false)
+        cancelRequested.set(false)
+        activeSynthJob = viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val resultStatus = repo.synthesizeScenes(
+                    projectId = projectId,
+                    onlySceneId = singleSceneId,
+                    shouldCancel = { cancelRequested.get() },
+                    shouldPause = { pauseRequested.get() }
+                )
+                _statusBanner.value = "On-device FL-Tiny baseline: ${resultStatus.label}"
+                refreshTelemetry()
+            } catch (t: Throwable) {
+                _statusBanner.value = "Synthesis failed: ${t.message}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun pauseSynthesis() {
+        pauseRequested.set(true)
+        _statusBanner.value = "Pausing cleanly after current window..."
+    }
+
+    fun cancelSynthesis() {
+        cancelRequested.set(true)
+        _statusBanner.value = "Cancelling active generation..."
+    }
+
+    fun generateVoiceAndSubtitles(projectId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val (_, note) = repo.generateVoiceAndSubtitles(projectId)
+                _statusBanner.value = note
+                refreshTelemetry()
+            } catch (t: Throwable) {
+                _statusBanner.value = "Voice/SRT error: ${t.message}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun renderFinalMp4(projectId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val validation = repo.renderAndValidateFinalMp4(projectId)
+                _lastExportValidation.value = validation
+                _statusBanner.value = validation.message
+                refreshTelemetry()
+            } catch (t: Throwable) {
+                _statusBanner.value = "Render failed: ${t.message}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        viewModelScope.launch {
+            repo.deleteProject(projectId)
+            if (_activeProjectId.value == projectId) {
+                _activeProjectId.value = null
+            }
+            refreshTelemetry()
+            _statusBanner.value = "Project and local media deleted."
+        }
+    }
+
+    fun cleanupTempFiles() {
+        val freed = repo.cleanupTempFiles()
+        refreshTelemetry()
+        _statusBanner.value = "Cleaned ${freed / 1024} KB of temporary files."
+    }
+
+    fun saveWorkerSettings(url: String, token: String) {
+        viewModelScope.launch {
+            repo.updateWorkerSettings(url, token)
+            _statusBanner.value = "Worker settings saved."
+        }
+    }
+
+    fun testWorkerConnection() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repo.testWorkerHealth()
+            res.onSuccess { health ->
+                _workerHealth.value = health
+                val modelTag = if (health.learnedModelReady) "Learned AI Ready" else "Untrained Worker"
+                _statusBanner.value = "Connected: ${health.engine} ($modelTag)"
+            }.onFailure { err ->
+                _workerHealth.value = null
+                _statusBanner.value = "Worker unreachable: ${err.message}"
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun runLearnedWorkerPipeline(projectId: String, retryFailed: Boolean = false) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val retryId = if (retryFailed) _workerJobState.value?.jobId else null
+            repo.runLearnedWorkerGeneration(
+                projectId = projectId,
+                retryExistingJobId = retryId,
+                onJobUpdate = { _workerJobState.value = it }
+            ).onSuccess { validation ->
+                _lastExportValidation.value = validation
+                _statusBanner.value = "Learned AI MP4 Ready: ${validation.message}"
+                refreshTelemetry()
+            }.onFailure { err ->
+                _statusBanner.value = "Worker AI error: ${err.message}"
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun dispatchToWorker(projectId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.dispatchStoryboardToWorker(projectId)
+                .onSuccess { msg -> _statusBanner.value = msg }
+                .onFailure { err -> _statusBanner.value = "Worker dispatch failed: ${err.message}" }
+            _isBusy.value = false
+        }
+    }
+
+    fun queueTrainingJob(datasetName: String, sampleCount: Int, epochs: Int) {
+        viewModelScope.launch {
+            repo.registerDatasetTrainingPlan(datasetName, sampleCount, epochs)
+            _statusBanner.value = "Training plan queued. Execute on GPU worker via fl_vision.training.train."
+        }
+    }
+
+    fun toggleDarkTheme(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setDarkTheme(enabled)
+        }
+    }
+}

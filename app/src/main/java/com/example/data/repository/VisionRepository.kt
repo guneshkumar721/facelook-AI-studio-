@@ -1,0 +1,935 @@
+package com.example.data.repository
+
+import android.content.Context
+import com.example.data.local.FaceLookDatabase
+import com.example.data.local.GenerationJobEntity
+import com.example.data.local.ModelVersionEntity
+import com.example.data.local.ProjectEntity
+import com.example.data.local.SceneEntity
+import com.example.data.local.TrainingJobEntity
+import com.example.data.model.AmbientSoundPreset
+import com.example.data.model.AspectRatioPreset
+import com.example.data.model.CameraMotionPreset
+import com.example.data.model.ColorGradePreset
+import com.example.data.model.ExportValidationResult
+import com.example.data.model.FpsPreset
+import com.example.data.model.HardwareCapabilities
+import com.example.data.model.ProjectMode
+import com.example.data.model.ProjectStatus
+import com.example.data.model.ResolutionPreset
+import com.example.data.model.SceneStatus
+import com.example.data.model.VoiceLanguage
+import com.example.data.preferences.StudioSettingsRepository
+import com.example.data.remote.FlWorkerApi
+import com.example.data.remote.WorkerHealthResponse
+import com.example.data.remote.WorkerStoryboardRequest
+import com.example.engine.FlCinemaEngine
+import com.example.engine.FlRenderEngine
+import com.example.engine.FlSceneIntelligence
+import com.example.engine.FlVisionCore
+import com.example.engine.FlVoiceAndSubtitleEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+class VisionRepository(
+    private val context: Context,
+    private val db: FaceLookDatabase,
+    private val settings: StudioSettingsRepository,
+    private val visionCore: FlVisionCore,
+    private val sceneIntelligence: FlSceneIntelligence,
+    private val voiceEngine: FlVoiceAndSubtitleEngine,
+    private val renderEngine: FlRenderEngine
+) {
+    val allProjects: Flow<List<ProjectEntity>> = db.projectDao().observeAllProjects()
+    val recentJobs: Flow<List<GenerationJobEntity>> = db.generationJobDao().observeRecentJobs()
+    val models: Flow<List<ModelVersionEntity>> = db.modelRegistryDao().observeModels()
+    val trainingJobs: Flow<List<TrainingJobEntity>> = db.trainingJobDao().observeTrainingJobs()
+    val studioSettings = settings.settingsFlow
+
+    fun observeProject(projectId: String): Flow<ProjectEntity?> = db.projectDao().observeProject(projectId)
+    fun observeScenes(projectId: String): Flow<List<SceneEntity>> = db.sceneDao().observeScenes(projectId)
+
+    fun probeHardware(): HardwareCapabilities = visionCore.probeHardware()
+    fun getUsedStorageBytes(): Long = visionCore.calculateUsedStorageBytes()
+    fun cleanupTempFiles(): Long = visionCore.cleanupTempFiles()
+
+    suspend fun ensureSeededModels() {
+        FaceLookDatabase.seedInitialModels(db.modelRegistryDao())
+    }
+
+    suspend fun createProjectWithStoryboard(
+        title: String,
+        prompt: String,
+        mode: ProjectMode,
+        targetMinutes: Int,
+        sceneDurationSec: Int,
+        resolution: ResolutionPreset,
+        aspectRatio: AspectRatioPreset,
+        visualStyle: String,
+        voiceLanguage: VoiceLanguage,
+        musicMood: String,
+        referenceImageUri: String?,
+        preferredCamera: CameraMotionPreset?,
+        fps: FpsPreset = FpsPreset.FPS_24,
+        colorGrade: ColorGradePreset = ColorGradePreset.TEAL_ORANGE,
+        ambientSound: AmbientSoundPreset = AmbientSoundPreset.MOUNTAIN_WIND
+    ): String = withContext(Dispatchers.IO) {
+        val projectId = "fl_${UUID.randomUUID().toString().take(8)}"
+        val now = System.currentTimeMillis()
+        val (_, bible) = sceneIntelligence.buildCharacterBible(prompt, visualStyle)
+        val scenes = sceneIntelligence.decomposeStoryboard(
+            projectId = projectId,
+            prompt = prompt,
+            targetMinutes = targetMinutes,
+            sceneDurationSec = sceneDurationSec,
+            visualStyle = visualStyle,
+            preferredCamera = preferredCamera
+        )
+        val project = ProjectEntity(
+            id = projectId,
+            title = title.ifBlank { "FaceLook Film ${projectId.takeLast(4)}" },
+            prompt = prompt.trim(),
+            mode = mode.id,
+            targetMinutes = targetMinutes,
+            sceneDurationSec = sceneDurationSec,
+            resolutionLabel = resolution.label,
+            aspectRatioLabel = aspectRatio.label,
+            visualStyle = visualStyle,
+            voiceLanguage = voiceLanguage.code,
+            musicMood = musicMood,
+            referenceImageUri = referenceImageUri,
+            characterBible = bible,
+            status = ProjectStatus.STORYBOARDED.id,
+            completedScenes = 0,
+            totalScenes = scenes.size,
+            finalMp4Path = null,
+            srtPath = null,
+            voiceAudioPath = null,
+            errorMessage = null,
+            fps = fps.fps,
+            colorGrade = colorGrade.id,
+            ambientSound = ambientSound.id,
+            qcReportJson = null,
+            createdAt = now,
+            updatedAt = now
+        )
+        db.projectDao().upsertProject(project)
+        db.sceneDao().upsertScenes(scenes)
+        logJob(
+            projectId = projectId,
+            jobType = "storyboard",
+            computeTarget = "FL-Scene Intelligence",
+            status = "completed",
+            progress = 1f,
+            message = "Decomposed ${scenes.size} scenes (${targetMinutes}m @ ${sceneDurationSec}s/scene)"
+        )
+        projectId
+    }
+
+    suspend fun updateScenePromptAndSubtitle(scene: SceneEntity, newPrompt: String, newSubtitle: String, newCamera: CameraMotionPreset) {
+        val updated = scene.copy(
+            visualPrompt = newPrompt.trim(),
+            subtitleText = newSubtitle.trim(),
+            cameraMotion = newCamera.id
+        )
+        db.sceneDao().updateScene(updated)
+    }
+
+    suspend fun synthesizeScenes(
+        projectId: String,
+        onlySceneId: String? = null,
+        shouldCancel: () -> Boolean = { false },
+        shouldPause: () -> Boolean
+    ): ProjectStatus = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getProject(projectId) ?: return@withContext ProjectStatus.FAILED
+        val scenes = db.sceneDao().getScenes(projectId).toMutableList()
+        if (scenes.isEmpty()) return@withContext ProjectStatus.FAILED
+
+        val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+        if (resPreset.requiresTrainedDit) {
+            throw IllegalStateException(
+                "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
+                    "On-device FL-Tiny Synth supports up to 480p SD only."
+            )
+        }
+        val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
+        val (width, height) = arPreset.dimensionsFor(resPreset.shortSidePx)
+        val projectDir = visionCore.getProjectDir(projectId)
+
+        val jobId = "job_${UUID.randomUUID().toString().take(8)}"
+        val startMs = System.currentTimeMillis()
+        db.projectDao().upsertProject(project.copy(status = ProjectStatus.GENERATING.id, errorMessage = null, updatedAt = startMs))
+        db.generationJobDao().upsertJob(
+            GenerationJobEntity(
+                id = jobId,
+                projectId = projectId,
+                jobType = if (onlySceneId != null) "scene_regen" else "scene_synth",
+                computeTarget = "FL-Tiny Structural Synth (On-Device)",
+                status = "running",
+                progress = 0f,
+                logMessage = "Synthesizing ${if (onlySceneId != null) "selected scene" else "${scenes.size} scenes"} at ${width}x$height",
+                createdAt = startMs,
+                updatedAt = startMs
+            )
+        )
+
+        var failureMsg: String? = null
+        for (i in scenes.indices) {
+            val sc = scenes[i]
+            if (onlySceneId != null && sc.id != onlySceneId) continue
+            if (onlySceneId == null && sc.status == SceneStatus.COMPLETED.id && !sc.clipPath.isNullOrBlank() && File(sc.clipPath).exists()) {
+                continue
+            }
+            if (shouldCancel()) {
+                val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.CANCELLED.id,
+                        completedScenes = doneCount,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                db.generationJobDao().upsertJob(
+                    GenerationJobEntity(
+                        id = jobId,
+                        projectId = projectId,
+                        jobType = "scene_synth",
+                        computeTarget = "FL-Tiny Structural Synth",
+                        status = "cancelled",
+                        progress = doneCount.toFloat() / scenes.size.toFloat(),
+                        logMessage = "Cancelled at $doneCount/${scenes.size} scenes",
+                        createdAt = startMs,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                return@withContext ProjectStatus.CANCELLED
+            }
+            if (shouldPause()) {
+                val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.PAUSED.id,
+                        completedScenes = doneCount,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                db.generationJobDao().upsertJob(
+                    GenerationJobEntity(
+                        id = jobId,
+                        projectId = projectId,
+                        jobType = "scene_synth",
+                        computeTarget = "FL-Tiny Structural Synth",
+                        status = "paused",
+                        progress = doneCount.toFloat() / scenes.size.toFloat(),
+                        logMessage = "Paused at $doneCount/${scenes.size} scenes",
+                        createdAt = startMs,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                return@withContext ProjectStatus.PAUSED
+            }
+
+            val runningScene = sc.copy(status = SceneStatus.RUNNING.id, lastError = null)
+            scenes[i] = runningScene
+            db.sceneDao().updateScene(runningScene)
+
+            val clipFile = File(projectDir, "${sc.id}.mp4")
+            try {
+                renderEngine.synthesizeSceneClip(
+                    scene = runningScene,
+                    width = width,
+                    height = height,
+                    visualStyle = project.visualStyle,
+                    referenceImageUri = project.referenceImageUri,
+                    outputClipFile = clipFile,
+                    fps = project.fps,
+                    colorGradeId = project.colorGrade
+                )
+                if (!clipFile.exists() || clipFile.length() < 32L) {
+                    throw IllegalStateException("Encoded clip missing or empty")
+                }
+                val doneScene = runningScene.copy(
+                    status = SceneStatus.COMPLETED.id,
+                    clipPath = clipFile.absolutePath,
+                    lastError = null
+                )
+                scenes[i] = doneScene
+                db.sceneDao().updateScene(doneScene)
+            } catch (t: Throwable) {
+                failureMsg = t.message ?: "Scene synthesis error"
+                val failedScene = runningScene.copy(
+                    status = SceneStatus.FAILED.id,
+                    retryCount = runningScene.retryCount + 1,
+                    lastError = failureMsg
+                )
+                scenes[i] = failedScene
+                db.sceneDao().updateScene(failedScene)
+            }
+
+            val completedCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
+            val prog = completedCount.toFloat() / scenes.size.toFloat()
+            db.projectDao().upsertProject(
+                project.copy(
+                    completedScenes = completedCount,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            db.generationJobDao().upsertJob(
+                GenerationJobEntity(
+                    id = jobId,
+                    projectId = projectId,
+                    jobType = "scene_synth",
+                    computeTarget = "FL-Tiny Structural Synth",
+                    status = "running",
+                    progress = prog,
+                    logMessage = "Completed $completedCount/${scenes.size} scenes",
+                    createdAt = startMs,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+
+        val finalDone = scenes.count { it.status == SceneStatus.COMPLETED.id }
+        val allDone = finalDone == scenes.size
+        val nextStatus = when {
+            allDone -> ProjectStatus.READY_TO_RENDER
+            failureMsg != null -> ProjectStatus.FAILED
+            else -> ProjectStatus.PAUSED
+        }
+        db.projectDao().upsertProject(
+            project.copy(
+                status = nextStatus.id,
+                completedScenes = finalDone,
+                errorMessage = failureMsg,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        db.generationJobDao().upsertJob(
+            GenerationJobEntity(
+                id = jobId,
+                projectId = projectId,
+                jobType = "scene_synth",
+                computeTarget = "FL-Tiny Structural Synth",
+                status = if (allDone) "completed" else "failed",
+                progress = finalDone.toFloat() / scenes.size.toFloat(),
+                logMessage = failureMsg ?: "All $finalDone scenes synthesized & ready for MP4 assembly",
+                createdAt = startMs,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        nextStatus
+    }
+
+    suspend fun generateVoiceAndSubtitles(projectId: String): Pair<File, String> = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getProject(projectId) ?: throw IllegalStateException("Project not found")
+        val scenes = db.sceneDao().getScenes(projectId)
+        val projectDir = visionCore.getProjectDir(projectId)
+
+        val srtFile = voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
+        val totalDur = scenes.sumOf { it.durationSec }.coerceIn(2, 30)
+        val script = scenes.take(8).joinToString(". ") { it.subtitleText }
+        val lang = VoiceLanguage.fromCode(project.voiceLanguage)
+        val (wavFile, voiceNote) = voiceEngine.synthesizeVoiceOrAmbientWav(
+            scriptText = script,
+            language = lang,
+            durationSec = totalDur,
+            outWavFile = File(projectDir, "voice_track.wav"),
+            ambientKind = project.ambientSound,
+            musicMood = project.musicMood
+        )
+
+        db.projectDao().upsertProject(
+            project.copy(
+                srtPath = srtFile.absolutePath,
+                voiceAudioPath = wavFile.absolutePath,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        logJob(
+            projectId = projectId,
+            jobType = "voice_synth",
+            computeTarget = "FL-Voice (${lang.label})",
+            status = "completed",
+            progress = 1f,
+            message = "$voiceNote • SRT (${scenes.size} cues)"
+        )
+        srtFile to voiceNote
+    }
+
+    suspend fun renderAndValidateFinalMp4(projectId: String): ExportValidationResult = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getProject(projectId) ?: throw IllegalStateException("Project not found")
+        val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
+        val clipFiles = scenes.mapNotNull { sc ->
+            sc.clipPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 32L }
+        }
+        if (clipFiles.size != scenes.size || clipFiles.isEmpty()) {
+            throw IllegalStateException("All scenes must be synthesized before final MP4 assembly (${clipFiles.size}/${scenes.size} ready).")
+        }
+
+        val projectDir = visionCore.getProjectDir(projectId)
+        if (project.srtPath.isNullOrBlank()) {
+            voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
+        }
+
+        val startMs = System.currentTimeMillis()
+        db.projectDao().upsertProject(project.copy(status = ProjectStatus.RENDERING.id, updatedAt = startMs))
+        val outMp4 = File(projectDir, "${project.id}_final.mp4")
+
+        val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+        val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
+        val (expW, expH) = arPreset.dimensionsFor(resPreset.shortSidePx)
+
+        val rawValidation = renderEngine.assembleFinalMp4(clipFiles, outMp4)
+        val qcReport = FlCinemaEngine.inspectOnDeviceExport(
+            mp4File = outMp4,
+            expectedWidth = expW,
+            expectedHeight = expH,
+            expectedFps = project.fps,
+            audioWavFile = project.voiceAudioPath?.let { File(it) },
+            isNativeSynthesis = false,
+            nativeModelRes = "FL-Tiny Structural Synth (Procedural Preview)"
+        )
+        val validation = rawValidation.copy(qcReport = qcReport)
+        val finalValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+        val nextStatus = if (finalValid) ProjectStatus.COMPLETED else ProjectStatus.FAILED
+
+        db.projectDao().upsertProject(
+            project.copy(
+                status = nextStatus.id,
+                finalMp4Path = if (finalValid) outMp4.absolutePath else null,
+                srtPath = File(projectDir, "subtitles.srt").takeIf { it.exists() }?.absolutePath ?: project.srtPath,
+                errorMessage = if (finalValid) null else validation.message,
+                qcReportJson = FlCinemaEngine.toJson(qcReport),
+                nativeResolution = qcReport.nativeModelResolution,
+                upscaledResolution = qcReport.upscaledResolution,
+                finalEncodedResolution = qcReport.finalEncodedResolution,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        logJob(
+            projectId = projectId,
+            jobType = "mp4_render",
+            computeTarget = "FL-Render + FL-Cinema QC",
+            status = if (finalValid) "completed" else "failed",
+            progress = 1f,
+            message = "${validation.message} • QC ${if (qcReport.passed) "PASSED" else "WARNING"}"
+        )
+        validation
+    }
+
+    /**
+     * Unified Single-Prompt Continuous Video Pipeline:
+     * Executes planning -> continuous generation -> audio/subtitle mix -> MP4 validation automatically.
+     * Routes to Self-Hosted Neural Worker (/api/v1/generate) when configured & healthy,
+     * otherwise runs the local FL-Tiny baseline end-to-end (capped honestly at 480p SD).
+     */
+    suspend fun runUnifiedPipeline(
+        projectId: String,
+        shouldPause: () -> Boolean,
+        shouldCancel: () -> Boolean,
+        onWorkerUpdate: (com.example.data.remote.WorkerJobStatusResponse) -> Unit = {}
+    ): Result<ExportValidationResult> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        val project = db.projectDao().getProject(projectId)
+            ?: return@withContext Result.failure(IllegalStateException("Project not found."))
+
+        if (current.workerBaseUrl.isNotBlank()) {
+            return@withContext runUnifiedWorkerGeneration(
+                project = project,
+                shouldPause = shouldPause,
+                shouldCancel = shouldCancel,
+                onJobUpdate = onWorkerUpdate
+            )
+        }
+
+        runCatching {
+            val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+            if (resPreset.requiresTrainedDit) {
+                val msg = "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
+                    "Configure your Self-Hosted GPU Worker in Engine Lab or switch to 480p SD preview."
+                db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = msg, updatedAt = System.currentTimeMillis()))
+                throw IllegalStateException(msg)
+            }
+            val synthStatus = synthesizeScenes(
+                projectId = projectId,
+                shouldCancel = shouldCancel,
+                shouldPause = shouldPause
+            )
+            if (synthStatus == ProjectStatus.PAUSED) {
+                throw IllegalStateException("Generation paused. Press Resume to continue from saved progress.")
+            }
+            if (synthStatus == ProjectStatus.CANCELLED) {
+                throw IllegalStateException("Generation cancelled by user.")
+            }
+            if (synthStatus == ProjectStatus.FAILED) {
+                throw IllegalStateException(db.projectDao().getProject(projectId)?.errorMessage ?: "Scene synthesis failed.")
+            }
+            generateVoiceAndSubtitles(projectId)
+            renderAndValidateFinalMp4(projectId)
+        }
+    }
+
+    private suspend fun runUnifiedWorkerGeneration(
+        project: ProjectEntity,
+        shouldPause: () -> Boolean,
+        shouldCancel: () -> Boolean,
+        onJobUpdate: (com.example.data.remote.WorkerJobStatusResponse) -> Unit
+    ): Result<ExportValidationResult> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        val bearer = "Bearer ${current.workerToken}"
+        val api = FlWorkerApi.create(current.workerBaseUrl)
+        val scenes = db.sceneDao().getScenes(project.id).sortedBy { it.sceneIndex }
+
+        runCatching {
+            val health = api.getHealth(bearer)
+            if (!health.learnedModelReady) {
+                throw IllegalStateException("Worker has no trained neural checkpoint loaded.")
+            }
+            val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+            if (!FlCinemaEngine.isResolutionAllowed(resPreset, visionCore.probeHardware(), health)) {
+                val msg = "${resPreset.label} locked on worker (${health.capabilities.deviceName}). " +
+                    "Requires trained FL-DiT 1.0 + GPU (${resPreset.minGpuVramMb} MB VRAM)."
+                db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = msg, updatedAt = System.currentTimeMillis()))
+                throw IllegalStateException(msg)
+            }
+            val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
+            val (reqWidth, reqHeight) = arPreset.dimensionsFor(resPreset.shortSidePx)
+
+            val existingJobId = project.workerJobId
+            var jobState = if (!existingJobId.isNullOrBlank() && (project.status == ProjectStatus.PAUSED.id || project.status == ProjectStatus.FAILED.id)) {
+                api.resumeJob(bearer, existingJobId)
+            } else {
+                val refB64 = project.referenceImageUri?.let { uriStr ->
+                    runCatching {
+                        context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { stream ->
+                            val bytes = stream.readBytes()
+                            if (bytes.size <= 5 * 1024 * 1024) {
+                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                            } else null
+                        }
+                    }.getOrNull()
+                }
+                api.generateUnified(
+                    bearerToken = bearer,
+                    request = com.example.data.remote.WorkerUnifiedGenerateRequest(
+                        projectId = project.id,
+                        title = project.title,
+                        prompt = project.prompt,
+                        mode = project.mode,
+                        targetMinutes = project.targetMinutes,
+                        windowSec = project.sceneDurationSec,
+                        visualStyle = project.visualStyle,
+                        resolution = resPreset.id,
+                        width = reqWidth,
+                        height = reqHeight,
+                        fps = project.fps,
+                        cameraPreset = scenes.firstOrNull()?.cameraMotion ?: "dolly_movement",
+                        colorGrade = project.colorGrade,
+                        ambientKind = project.ambientSound,
+                        musicMood = project.musicMood,
+                        referenceImageBase64 = refB64
+                    )
+                )
+            }
+
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.GENERATING.id,
+                    workerJobId = jobState.jobId,
+                    errorMessage = null,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            onJobUpdate(jobState)
+
+            var pauseSent = false
+            var cancelSent = false
+            var polls = 0
+            while (jobState.status !in listOf("completed", "failed", "paused", "cancelled") && polls < 720) {
+                if (shouldCancel() && !cancelSent) {
+                    jobState = api.cancelJob(bearer, jobState.jobId)
+                    cancelSent = true
+                } else if (shouldPause() && !pauseSent) {
+                    jobState = api.pauseJob(bearer, jobState.jobId)
+                    pauseSent = true
+                }
+                kotlinx.coroutines.delay(500L)
+                jobState = api.getJobStatus(bearer, jobState.jobId)
+                onJobUpdate(jobState)
+                syncWorkerScenesToRoom(project, scenes, jobState)
+                polls++
+            }
+
+            if (jobState.status == "paused") {
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.PAUSED.id,
+                        completedScenes = jobState.completedScenes,
+                        workerJobId = jobState.jobId,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                throw IllegalStateException("Paused cleanly after ${jobState.completedScenes}/${jobState.totalScenes} windows.")
+            }
+            if (jobState.status == "cancelled") {
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.CANCELLED.id,
+                        completedScenes = jobState.completedScenes,
+                        workerJobId = jobState.jobId,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                throw IllegalStateException("Generation cancelled.")
+            }
+            if (jobState.status == "failed" || !jobState.exportReady) {
+                val errMsg = jobState.errorMessage.ifBlank { "Worker inference did not complete." }
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.FAILED.id,
+                        completedScenes = jobState.completedScenes,
+                        workerJobId = jobState.jobId,
+                        errorMessage = errMsg,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                throw IllegalStateException(errMsg)
+            }
+
+            val projDir = visionCore.getProjectDir(project.id)
+            val outMp4 = File(projDir, "${project.id}_worker_final.mp4")
+            api.downloadExport(bearer, project.id).byteStream().use { input ->
+                outMp4.outputStream().use { output -> input.copyTo(output) }
+            }
+            val rawValidation = renderEngine.validateMp4(outMp4)
+            val remoteQc = jobState.qcReport?.let { FlCinemaEngine.fromWorkerDto(it) }
+                ?: runCatching { FlCinemaEngine.fromWorkerDto(api.getExportQualityReport(bearer, project.id)) }.getOrNull()
+                ?: FlCinemaEngine.inspectOnDeviceExport(
+                    mp4File = outMp4,
+                    expectedWidth = reqWidth,
+                    expectedHeight = reqHeight,
+                    expectedFps = project.fps,
+                    audioWavFile = null,
+                    isNativeSynthesis = false,
+                    nativeModelRes = jobState.nativeModelResolution.ifBlank { "32x32 (FL-MicroNet Worker)" }
+                )
+            val validation = rawValidation.copy(qcReport = remoteQc)
+            val valid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = if (valid) ProjectStatus.COMPLETED.id else ProjectStatus.FAILED.id,
+                    completedScenes = jobState.completedScenes,
+                    finalMp4Path = if (valid) outMp4.absolutePath else null,
+                    workerJobId = jobState.jobId,
+                    errorMessage = if (valid) null else validation.message,
+                    qcReportJson = FlCinemaEngine.toJson(remoteQc),
+                    nativeResolution = remoteQc.nativeModelResolution,
+                    upscaledResolution = remoteQc.upscaledResolution,
+                    finalEncodedResolution = remoteQc.finalEncodedResolution,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(
+                projectId = project.id,
+                jobType = "unified_pipeline",
+                computeTarget = "${current.workerBaseUrl} (${jobState.modelCheckpoint})",
+                status = if (valid) "completed" else "failed",
+                progress = 1f,
+                message = "Unified Film Ready: ${validation.message}"
+            )
+            validation
+        }
+    }
+
+    suspend fun recoverInterruptedProjects() = withContext(Dispatchers.IO) {
+        val existing = db.projectDao().observeAllProjects().first()
+        existing.filter {
+            it.status == ProjectStatus.GENERATING.id || it.status == ProjectStatus.RENDERING.id
+        }.forEach { stale ->
+            db.projectDao().upsertProject(
+                stale.copy(
+                    status = ProjectStatus.PAUSED.id,
+                    errorMessage = "Recovered interrupted session cleanly. Tap Resume to continue.",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
+        visionCore.getProjectDir(projectId).deleteRecursively()
+        db.projectDao().deleteProject(projectId)
+    }
+
+    suspend fun testWorkerHealth(): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        if (current.workerBaseUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Enter your Self-Hosted FL-Vision Worker URL first."))
+        }
+        runCatching {
+            val api = FlWorkerApi.create(current.workerBaseUrl)
+            api.getHealth("Bearer ${current.workerToken}")
+        }
+    }
+
+    suspend fun runLearnedWorkerGeneration(
+        projectId: String,
+        retryExistingJobId: String? = null,
+        onJobUpdate: (com.example.data.remote.WorkerJobStatusResponse) -> Unit = {}
+    ): Result<ExportValidationResult> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        if (current.workerBaseUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No Self-Hosted Worker URL configured."))
+        }
+        val project = db.projectDao().getProject(projectId)
+            ?: return@withContext Result.failure(IllegalStateException("Project not found."))
+        val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
+        val bearer = "Bearer ${current.workerToken}"
+        val api = FlWorkerApi.create(current.workerBaseUrl)
+
+        runCatching {
+            val health = api.getHealth(bearer)
+            if (!health.learnedModelReady) {
+                throw IllegalStateException("Worker has no trained neural checkpoint loaded. Never substituting FL-Tiny Structural Synth.")
+            }
+
+            val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+            if (!FlCinemaEngine.isResolutionAllowed(resPreset, visionCore.probeHardware(), health)) {
+                throw IllegalStateException(
+                    "${resPreset.label} is locked on worker (${health.capabilities.deviceName}). " +
+                        "Requires trained FL-DiT 1.0 + GPU (${resPreset.minGpuVramMb} MB VRAM)."
+                )
+            }
+            val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
+            val (reqWidth, reqHeight) = arPreset.dimensionsFor(resPreset.shortSidePx)
+
+            db.projectDao().upsertProject(
+                project.copy(status = ProjectStatus.GENERATING.id, errorMessage = null, updatedAt = System.currentTimeMillis())
+            )
+
+            var jobState = if (retryExistingJobId != null) {
+                api.retryJob(bearer, retryExistingJobId)
+            } else {
+                val refB64 = project.referenceImageUri?.let { uriStr ->
+                    runCatching {
+                        context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { stream ->
+                            val bytes = stream.readBytes()
+                            if (bytes.size <= 5 * 1024 * 1024) {
+                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                            } else null
+                        }
+                    }.getOrNull()
+                }
+                val workerScenes = scenes.map { sc ->
+                    com.example.data.remote.WorkerSceneDto(
+                        sceneIndex = sc.sceneIndex,
+                        sceneId = sc.id,
+                        title = sc.title,
+                        visualPrompt = sc.visualPrompt,
+                        continuityAnchor = sc.continuityAnchor,
+                        cameraMotion = sc.cameraMotion,
+                        transitionIn = sc.transitionIn,
+                        durationSec = sc.durationSec,
+                        subtitleText = sc.subtitleText,
+                        status = sc.status
+                    )
+                }
+                api.submitProject(
+                    bearerToken = bearer,
+                    request = WorkerStoryboardRequest(
+                        projectId = project.id,
+                        title = project.title,
+                        prompt = project.prompt,
+                        mode = project.mode,
+                        targetMinutes = project.targetMinutes,
+                        sceneDurationSec = project.sceneDurationSec,
+                        visualStyle = project.visualStyle,
+                        scenes = workerScenes,
+                        referenceImageBase64 = refB64
+                    )
+                )
+                api.startJob(
+                    bearerToken = bearer,
+                    request = com.example.data.remote.WorkerStartJobRequest(
+                        projectId = project.id,
+                        width = reqWidth,
+                        height = reqHeight,
+                        fps = project.fps,
+                        cameraPreset = scenes.firstOrNull()?.cameraMotion ?: "dolly_movement",
+                        colorGrade = project.colorGrade,
+                        ambientKind = project.ambientSound,
+                        musicMood = project.musicMood
+                    )
+                )
+            }
+
+            onJobUpdate(jobState)
+            var polls = 0
+            while (jobState.status != "completed" && jobState.status != "failed" && polls < 180) {
+                kotlinx.coroutines.delay(500L)
+                jobState = api.getJobStatus(bearer, jobState.jobId)
+                onJobUpdate(jobState)
+                syncWorkerScenesToRoom(project, scenes, jobState)
+                polls++
+            }
+            syncWorkerScenesToRoom(project, scenes, jobState)
+
+            if (jobState.status == "failed") {
+                db.projectDao().upsertProject(
+                    project.copy(
+                        status = ProjectStatus.FAILED.id,
+                        completedScenes = jobState.completedScenes,
+                        errorMessage = jobState.errorMessage.ifBlank { "Worker inference failed" },
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                throw IllegalStateException(jobState.errorMessage.ifBlank { "Worker inference failed" })
+            }
+            if (!jobState.exportReady) {
+                throw IllegalStateException("Worker job timed out before export became ready.")
+            }
+
+            val projDir = visionCore.getProjectDir(projectId)
+            val outMp4 = File(projDir, "${project.id}_worker_final.mp4")
+            api.downloadExport(bearer, project.id).byteStream().use { input ->
+                outMp4.outputStream().use { output -> input.copyTo(output) }
+            }
+            val rawValidation = renderEngine.validateMp4(outMp4)
+            val remoteQc = jobState.qcReport?.let { FlCinemaEngine.fromWorkerDto(it) }
+                ?: runCatching { FlCinemaEngine.fromWorkerDto(api.getExportQualityReport(bearer, project.id)) }.getOrNull()
+                ?: FlCinemaEngine.inspectOnDeviceExport(
+                    mp4File = outMp4,
+                    expectedWidth = reqWidth,
+                    expectedHeight = reqHeight,
+                    expectedFps = project.fps,
+                    audioWavFile = null,
+                    isNativeSynthesis = false,
+                    nativeModelRes = "32x32 (FL-MicroNet Worker)"
+                )
+            val validation = rawValidation.copy(qcReport = remoteQc)
+            val valid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = if (valid) ProjectStatus.COMPLETED.id else ProjectStatus.FAILED.id,
+                    completedScenes = jobState.completedScenes,
+                    finalMp4Path = if (valid) outMp4.absolutePath else null,
+                    workerJobId = jobState.jobId,
+                    errorMessage = if (valid) null else validation.message,
+                    qcReportJson = FlCinemaEngine.toJson(remoteQc),
+                    nativeResolution = remoteQc.nativeModelResolution,
+                    upscaledResolution = remoteQc.upscaledResolution,
+                    finalEncodedResolution = remoteQc.finalEncodedResolution,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(
+                projectId = projectId,
+                jobType = "worker_learned_ai",
+                computeTarget = "${current.workerBaseUrl} (${jobState.modelCheckpoint})",
+                status = if (valid) "completed" else "failed",
+                progress = 1f,
+                message = "Learned AI Export: ${validation.message}"
+            )
+            validation
+        }
+    }
+
+    private suspend fun syncWorkerScenesToRoom(
+        project: ProjectEntity,
+        localScenes: List<SceneEntity>,
+        jobState: com.example.data.remote.WorkerJobStatusResponse
+    ) {
+        val remoteById = jobState.scenes.associateBy { it.sceneId }
+        val updated = localScenes.map { sc ->
+            val remote = remoteById[sc.id]
+            if (remote != null) sc.copy(status = remote.status) else sc
+        }
+        db.sceneDao().upsertScenes(updated)
+        db.projectDao().upsertProject(
+            project.copy(
+                completedScenes = jobState.completedScenes,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun dispatchStoryboardToWorker(projectId: String): Result<String> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        if (current.workerBaseUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No Self-Hosted Worker URL configured."))
+        }
+        val project = db.projectDao().getProject(projectId)
+            ?: return@withContext Result.failure(IllegalStateException("Project not found."))
+        runCatching {
+            val api = FlWorkerApi.create(current.workerBaseUrl)
+            val resp = api.createStoryboard(
+                bearerToken = "Bearer ${current.workerToken}",
+                request = WorkerStoryboardRequest(
+                    projectId = project.id,
+                    title = project.title,
+                    prompt = project.prompt,
+                    mode = project.mode,
+                    targetMinutes = project.targetMinutes,
+                    sceneDurationSec = project.sceneDurationSec,
+                    visualStyle = project.visualStyle
+                )
+            )
+            logJob(
+                projectId = projectId,
+                jobType = "worker_dispatch",
+                computeTarget = current.workerBaseUrl,
+                status = "completed",
+                progress = 1f,
+                message = "Synced ${resp.sceneCount} scenes to self-hosted FL-Vision worker"
+            )
+            "Synced ${resp.sceneCount} scenes to worker"
+        }
+    }
+
+    suspend fun registerDatasetTrainingPlan(datasetName: String, sampleCount: Int, epochs: Int) {
+        val job = TrainingJobEntity(
+            id = "trn_${UUID.randomUUID().toString().take(8)}",
+            datasetName = datasetName.ifBlank { "Custom Open-License Video Set" },
+            sampleCount = sampleCount.coerceAtLeast(1),
+            targetEpochs = epochs.coerceIn(1, 200),
+            completedEpochs = 0,
+            currentLoss = 0.0,
+            status = "Queued (Requires PyTorch GPU Host)",
+            targetModelVersion = "fl-dit-1.0.0-alpha",
+            notes = "Run `python -m fl_vision.training.train` on your self-hosted GPU node using this dataset manifest.",
+            createdAt = System.currentTimeMillis()
+        )
+        db.trainingJobDao().upsertTrainingJob(job)
+    }
+
+    suspend fun updateWorkerSettings(url: String, token: String) = settings.updateWorkerConfig(url, token)
+    suspend fun setDarkTheme(enabled: Boolean) = settings.setDarkTheme(enabled)
+
+    private suspend fun logJob(
+        projectId: String,
+        jobType: String,
+        computeTarget: String,
+        status: String,
+        progress: Float,
+        message: String
+    ) {
+        val now = System.currentTimeMillis()
+        db.generationJobDao().upsertJob(
+            GenerationJobEntity(
+                id = "job_${UUID.randomUUID().toString().take(8)}",
+                projectId = projectId,
+                jobType = jobType,
+                computeTarget = computeTarget,
+                status = status,
+                progress = progress,
+                logMessage = message,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+    }
+}

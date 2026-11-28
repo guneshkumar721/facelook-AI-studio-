@@ -1,0 +1,902 @@
+"""
+FL-Vision Self-Hosted Worker HTTP Server (Zero-Budget GPU/CPU Node).
+Supports both:
+  1) Zero-dependency Python stdlib ThreadingHTTPServer (runs out-of-the-box on Python 3.10+)
+  2) FastAPI ASGI app (`create_app()`) for production uvicorn workers
+
+Endpoints:
+  GET  /api/v1/health
+  POST /api/v1/generate                  (Unified Single-Prompt Continuous Video Job)
+  POST /api/v1/storyboard
+  POST /api/v1/projects/submit
+  POST /api/v1/jobs/start
+  GET  /api/v1/jobs/{job_id}
+  POST /api/v1/jobs/{job_id}/pause
+  POST /api/v1/jobs/{job_id}/resume
+  POST /api/v1/jobs/{job_id}/cancel
+  POST /api/v1/jobs/{job_id}/retry
+  GET  /api/v1/exports/{project_id}
+  GET  /api/v1/exports/{project_id}/qc
+
+Security:
+  - Constant-time Bearer token check (FL_WORKER_TOKEN)
+  - Sliding-window per-IP rate limiting
+  - Upload/prompt size limits & strict ID sanitization
+  - Fail-closed 720p/1080p/1440p/2160p hardware & trained checkpoint gate
+"""
+
+import base64
+from collections import defaultdict, deque
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Dict, List, Optional
+import uuid
+
+from fl_vision.core.checkpoint_manager import CheckpointManager
+from fl_vision.core.hardware import probe_compute_capabilities
+from fl_vision.core.orchestrator import FLVisionOrchestrator
+from fl_vision.engines.cinema_engine import (
+    CINEMATIC_CAMERAS,
+    CINEMATIC_RESOLUTIONS,
+    SUPPORTED_FPS,
+    get_supported_resolutions,
+    inspect_video_quality,
+)
+from fl_vision.engines.hd_pipeline import estimate_1080p_budget
+from fl_vision.engines.long_context import FLLongContext
+from fl_vision.engines.long_motion import FLLongMotionPlanner
+from fl_vision.engines.micro_infer import run_learned_micro_inference
+from fl_vision.engines.render import FLRenderEngine, validate_mp4_container
+from fl_vision.engines.scene_intelligence import FLSceneIntelligence, ScenePlan, StoryboardPlan
+from fl_vision.engines.world_memory import FLWorldMemory
+
+
+SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
+MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB limit for project + ref image JSON
+
+
+def sanitize_id(raw: str) -> str:
+    if not SAFE_ID_RE.match(raw):
+        raise ValueError("Invalid identifier format.")
+    return raw
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self, max_per_minute: int = 120):
+        self.max_per_minute = max_per_minute
+        self._hits: Dict[str, deque] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, client_ip: str) -> bool:
+        now = time.time()
+        with self._lock:
+            q = self._hits[client_ip]
+            while q and (now - q[0]) > 60.0:
+                q.popleft()
+            if len(q) >= self.max_per_minute:
+                return False
+            q.append(now)
+            return True
+
+
+def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
+    if not expected_token:
+        return False
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return False
+    provided = auth_header[len("Bearer "):].strip()
+    return hmac.compare_digest(provided, expected_token)
+
+
+class WorkerRuntimeState:
+    """Thread-safe job scheduler & persistent cross-window runner backed by disk checkpoints."""
+
+    def __init__(self, storage_dir: str, checkpoint_dir: str, expected_token: str, rate_limit: int = 120):
+        self.storage_dir = os.path.abspath(storage_dir)
+        self.checkpoint_dir = os.path.abspath(checkpoint_dir)
+        os.makedirs(self.storage_dir, exist_ok=True)
+        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        self.expected_token = expected_token
+        self.limiter = SlidingWindowRateLimiter(rate_limit)
+        self.scene_intel = FLSceneIntelligence()
+        self.long_context = FLLongContext()
+        self.long_motion = FLLongMotionPlanner()
+        self.orchestrator = FLVisionOrchestrator(self.storage_dir)
+        self.render_engine = FLRenderEngine()
+        self.ckpt_mgr = CheckpointManager(self.checkpoint_dir)
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._job_flags: Dict[str, Dict[str, bool]] = {}
+        self._lock = threading.Lock()
+
+    def get_active_learned_checkpoint(self) -> Optional[str]:
+        records = self.ckpt_mgr.load_registry()
+        for rec in reversed(records):
+            if rec.is_trained and os.path.exists(rec.checkpoint_path):
+                return rec.checkpoint_path
+        return None
+
+    def get_checkpoint_sha(self, ckpt_path: str) -> str:
+        for rec in self.ckpt_mgr.load_registry():
+            if os.path.abspath(rec.checkpoint_path) == os.path.abspath(ckpt_path):
+                return rec.sha256
+        return self.ckpt_mgr.compute_sha256(ckpt_path) if os.path.exists(ckpt_path) else ""
+
+    def health_payload(self) -> Dict[str, Any]:
+        caps = probe_compute_capabilities(self.storage_dir)
+        records = [r.to_dict() for r in self.ckpt_mgr.load_registry() if r.is_trained]
+        has_dit = any(r["model_id"] == "fl-dit-1.0" and r["is_trained"] for r in records)
+        return {
+            "status": "ok",
+            "engine": "FL-Vision Engine 1.0 (Unified Long-Context & FL-Cinema)",
+            "capabilities": caps.to_dict(),
+            "trained_models": records,
+            "learned_model_ready": self.get_active_learned_checkpoint() is not None,
+            "supported_resolutions": get_supported_resolutions(has_dit, caps.gpu_available, caps.vram_mb),
+            "supported_fps": [24, 25, 30, 60],
+            "max_duration_minutes": 30,
+            "budget_1080p_30m": estimate_1080p_budget(1800, 24).to_dict(),
+        }
+
+    def _validate_resolution_gate(self, export_width: int, export_height: int) -> None:
+        caps = probe_compute_capabilities(self.storage_dir)
+        records = [r for r in self.ckpt_mgr.load_registry() if r.is_trained]
+        has_dit = any(r.model_id == "fl-dit-1.0" and r.is_trained for r in records)
+        short_side = min(export_width, export_height)
+        long_side = max(export_width, export_height)
+        if short_side > 480 or long_side > 854:
+            allowed_specs = get_supported_resolutions(has_dit, caps.gpu_available, caps.vram_mb)
+            matching_allowed = any(
+                s["supported"] and short_side <= min(s["width"], s["height"]) and long_side <= max(s["width"], s["height"])
+                for s in allowed_specs
+            )
+            if not matching_allowed:
+                raise ValueError(
+                    f"Requested resolution {export_width}x{export_height} is locked: "
+                    "requires trained FL-DiT 1.0 + GPU VRAM (>=12288 MB for 1080p Full HD). "
+                    "Never substituting upscaled low-res as native HD/1080p."
+                )
+
+    def _save_reference_image(self, proj_dir: str, ref_b64: Optional[str]) -> Optional[str]:
+        if not isinstance(ref_b64, str) or not ref_b64.strip():
+            return None
+        raw = base64.b64decode(ref_b64.strip(), validate=True)
+        if len(raw) > 5 * 1024 * 1024:
+            raise ValueError("Reference image exceeds 5 MB limit.")
+        ext = ".png" if raw.startswith(b"\x89PNG") else ".jpg"
+        if raw.startswith(b"P6"):
+            ext = ".ppm"
+        ref_path = os.path.join(proj_dir, f"reference_input{ext}")
+        with open(ref_path, "wb") as fh:
+            fh.write(raw)
+        return ref_path
+
+    def submit_project(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        pid = sanitize_id(str(body.get("project_id", f"fl_{uuid.uuid4().hex[:8]}")))
+        title = str(body.get("title", "FaceLook Film"))[:120]
+        prompt = str(body.get("prompt", "")).strip()
+        if len(prompt) < 3 or len(prompt) > 4000:
+            raise ValueError("Prompt must be between 3 and 4000 characters.")
+        mode = str(body.get("mode", "text2video"))
+        target_minutes = max(1, min(30, int(body.get("target_minutes", 1))))
+        scene_duration_sec = max(4, min(20, int(body.get("scene_duration_sec", 12))))
+        visual_style = str(body.get("visual_style", "Cinematic Realism"))
+
+        plan = self.scene_intel.plan_storyboard(
+            project_id=pid,
+            title=title,
+            prompt=prompt,
+            mode=mode,
+            target_minutes=target_minutes,
+            scene_duration_sec=scene_duration_sec,
+            visual_style=visual_style,
+        )
+        custom_scenes = body.get("scenes")
+        if isinstance(custom_scenes, list) and custom_scenes:
+            plan.scenes = [
+                ScenePlan(
+                    scene_index=idx,
+                    scene_id=sanitize_id(str(sc.get("scene_id", f"{pid}_sc_{idx + 1:03d}"))),
+                    title=str(sc.get("title", f"Scene {idx + 1}"))[:120],
+                    visual_prompt=str(sc.get("visual_prompt", prompt))[:2000],
+                    continuity_anchor=str(sc.get("continuity_anchor", plan.scenes[0].continuity_anchor)),
+                    camera_motion=str(sc.get("camera_motion", "dolly_movement")),
+                    transition_in=str(sc.get("transition_in", "crossfade")),
+                    duration_sec=max(2, min(20, int(sc.get("duration_sec", 4)))),
+                    subtitle_text=str(sc.get("subtitle_text", title))[:200],
+                )
+                for idx, sc in enumerate(custom_scenes)
+            ]
+
+        proj_dir = os.path.join(self.storage_dir, pid)
+        os.makedirs(proj_dir, exist_ok=True)
+        self._save_reference_image(proj_dir, body.get("reference_image_base64"))
+        self.orchestrator.save_storyboard(plan)
+        return plan.to_dict()
+
+    def generate_unified(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Unified Single-Prompt Pipeline:
+        ONE prompt (+ optional ref image) -> FL-LongContext -> FL-World Memory -> FL-LongMotion ->
+        internal checkpointed windows -> FL-MicroNet/FL-DiT + FL-SpatialNet + FL-TemporalNet +
+        FL-Continuity Engine + FL-Audio Engine -> seamless MP4 + QC.
+        """
+        ckpt_path = self.get_active_learned_checkpoint()
+        if not ckpt_path:
+            raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
+
+        pid = sanitize_id(str(body.get("project_id", f"fl_{uuid.uuid4().hex[:8]}")))
+        title = str(body.get("title", "FaceLook Continuous Film"))[:120]
+        prompt = str(body.get("prompt", "")).strip()
+        if len(prompt) < 3 or len(prompt) > 4000:
+            raise ValueError("Prompt must be between 3 and 4000 characters.")
+
+        mode = str(body.get("mode", "image2video" if body.get("reference_image_base64") else "text2video"))
+        visual_style = str(body.get("visual_style", "Cinematic Realism"))
+
+        res_tier = str(body.get("resolution", "")).lower().strip()
+        if res_tier in CINEMATIC_RESOLUTIONS:
+            spec = CINEMATIC_RESOLUTIONS[res_tier]
+            export_width = spec.width
+            export_height = spec.height
+        else:
+            export_width = max(64, int(body.get("width", 480)))
+            export_height = max(64, int(body.get("height", 270)))
+
+        # Fail-closed resolution gate BEFORE launching background threads
+        self._validate_resolution_gate(export_width, export_height)
+
+        target_minutes = max(1, min(30, int(body.get("target_minutes", 1))))
+        total_duration_sec = int(body.get("total_duration_sec", target_minutes * 60))
+        total_duration_sec = max(2, min(1800, total_duration_sec))
+        window_sec = max(2, min(20, int(body.get("window_sec", 8))))
+        max_windows_override = body.get("max_windows_override")
+        if max_windows_override is not None:
+            max_windows_override = int(max_windows_override)
+
+        camera_preset = str(body.get("camera_preset", "dolly_movement"))
+        if camera_preset not in CINEMATIC_CAMERAS:
+            camera_preset = "dolly_movement"
+
+        semantics = self.long_context.parse_prompt(prompt, visual_style=visual_style)
+        windows = self.long_context.build_window_plan(
+            prompt=prompt,
+            total_duration_sec=total_duration_sec,
+            window_sec=window_sec,
+            visual_style=visual_style,
+            preferred_camera=camera_preset,
+            max_windows_override=max_windows_override,
+        )
+        motion_plans = self.long_motion.plan_trajectories(windows, base_camera_preset=camera_preset)
+
+        proj_dir = os.path.join(self.storage_dir, pid)
+        os.makedirs(proj_dir, exist_ok=True)
+        self._save_reference_image(proj_dir, body.get("reference_image_base64"))
+
+        world_mgr = FLWorldMemory(os.path.join(proj_dir, "world_memory.json"))
+        world_state = world_mgr.initialize(pid, semantics)
+
+        scenes = [
+            ScenePlan(
+                scene_index=w.window_index,
+                scene_id=f"{pid}_win_{w.window_index + 1:03d}",
+                title=f"Window {w.window_index + 1}: {w.narrative_phase.split(' ')[0]}",
+                visual_prompt=w.window_prompt,
+                continuity_anchor=w.continuity_anchor,
+                camera_motion=w.camera_preset,
+                transition_in=w.transition_in,
+                duration_sec=w.duration_sec,
+                subtitle_text=w.subtitle_text,
+            )
+            for w in windows
+        ]
+        plan = StoryboardPlan(
+            project_id=pid,
+            title=title,
+            source_prompt=prompt,
+            mode=mode,
+            target_minutes=target_minutes,
+            scene_duration_sec=window_sec,
+            visual_style=visual_style,
+            character_bible=world_state.summary(),
+            scenes=scenes,
+        )
+        self.orchestrator.save_storyboard(plan)
+
+        motion_path = os.path.join(proj_dir, "long_motion.json")
+        with open(motion_path, "w", encoding="utf-8") as mfh:
+            json.dump([mp.to_dict() for mp in motion_plans], mfh, indent=2)
+
+        start_payload = {
+            "project_id": pid,
+            "width": export_width,
+            "height": export_height,
+            "fps": int(body.get("fps", 24)),
+            "camera_preset": camera_preset,
+            "color_grade": body.get("color_grade", "teal_orange"),
+            "ambient_kind": body.get("ambient_kind", "mountain_wind"),
+            "music_mood": body.get("music_mood", "ambient_cinema"),
+            "simulate_fail_scene_index": body.get("simulate_fail_scene_index"),
+            "unified_mode": True,
+            "per_window_duration_cap": int(body.get("per_window_duration_cap", 4)),
+            "world_memory_summary": world_state.summary(),
+        }
+        return self.start_job(start_payload)
+
+    def start_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        pid = sanitize_id(str(body.get("project_id", "")))
+        ckpt_path = self.get_active_learned_checkpoint()
+        if not ckpt_path:
+            raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
+
+        plan = self.orchestrator.load_storyboard(pid)
+        simulate_fail_idx = body.get("simulate_fail_scene_index")
+        only_scene_id = body.get("only_scene_id")
+        export_width = max(64, int(body.get("width", 480)))
+        export_height = max(64, int(body.get("height", 270)))
+        self._validate_resolution_gate(export_width, export_height)
+
+        req_fps = int(body.get("fps", 24))
+        safe_fps = req_fps if req_fps in SUPPORTED_FPS else 24
+        camera_preset = str(body.get("camera_preset", "dolly_movement"))
+        if camera_preset not in CINEMATIC_CAMERAS:
+            camera_preset = "dolly_movement"
+        color_grade = str(body.get("color_grade", "teal_orange"))[:40]
+        ambient_kind = str(body.get("ambient_kind", "mountain_wind"))[:40]
+        music_mood = str(body.get("music_mood", "ambient_cinema"))[:40]
+
+        job_id = f"wjob_{uuid.uuid4().hex[:10]}"
+        job_record = {
+            "job_id": job_id,
+            "project_id": pid,
+            "status": "queued",
+            "stage_label": "Planning Context & World Memory",
+            "progress": 0.0,
+            "completed_scenes": 0,
+            "total_scenes": len(plan.scenes),
+            "current_window": 0,
+            "total_windows": len(plan.scenes),
+            "model_checkpoint": os.path.basename(ckpt_path),
+            "native_model_resolution": "32x32",
+            "upscaled_resolution": f"{export_width}x{export_height}",
+            "final_encoded_resolution": f"{export_width}x{export_height}",
+            "world_memory_summary": str(body.get("world_memory_summary", plan.character_bible)),
+            "error_message": "",
+            "export_ready": False,
+            "scenes": [s.to_dict() for s in plan.scenes],
+            "simulate_fail_scene_index": simulate_fail_idx,
+            "only_scene_id": only_scene_id,
+            "width": export_width,
+            "height": export_height,
+            "fps": safe_fps,
+            "camera_preset": camera_preset,
+            "color_grade": color_grade,
+            "ambient_kind": ambient_kind,
+            "music_mood": music_mood,
+            "per_window_duration_cap": int(body.get("per_window_duration_cap", 4)),
+        }
+        with self._lock:
+            self._jobs[job_id] = job_record
+            self._job_flags[job_id] = {"pause": False, "cancel": False}
+
+        t = threading.Thread(target=self._execute_job, args=(job_id, ckpt_path), daemon=True)
+        t.start()
+        return self.get_job(job_id)
+
+    def pause_job(self, job_id: str) -> Dict[str, Any]:
+        jid = sanitize_id(job_id)
+        with self._lock:
+            rec = self._jobs.get(jid)
+            if not rec:
+                raise KeyError("Job not found")
+            if rec["status"] in ("completed", "cancelled"):
+                return json.loads(json.dumps(rec))
+            self._job_flags.setdefault(jid, {"pause": False, "cancel": False})["pause"] = True
+            rec["stage_label"] = "Pausing after active window checkpoint..."
+            return json.loads(json.dumps(rec))
+
+    def resume_job(self, job_id: str) -> Dict[str, Any]:
+        jid = sanitize_id(job_id)
+        with self._lock:
+            rec = self._jobs.get(jid)
+            if not rec:
+                raise KeyError("Job not found")
+            if rec["status"] == "cancelled":
+                raise ValueError("Cannot resume a cancelled job.")
+            if rec["status"] == "running":
+                return json.loads(json.dumps(rec))
+            self._job_flags[jid] = {"pause": False, "cancel": False}
+            rec["simulate_fail_scene_index"] = None
+            rec["error_message"] = ""
+            rec["status"] = "queued"
+            rec["stage_label"] = "Resuming from saved window checkpoint"
+        ckpt_path = self.get_active_learned_checkpoint()
+        if not ckpt_path:
+            raise RuntimeError("No trained neural checkpoint registered on worker.")
+        t = threading.Thread(target=self._execute_job, args=(jid, ckpt_path), daemon=True)
+        t.start()
+        return self.get_job(jid)
+
+    def cancel_job(self, job_id: str) -> Dict[str, Any]:
+        jid = sanitize_id(job_id)
+        with self._lock:
+            rec = self._jobs.get(jid)
+            if not rec:
+                raise KeyError("Job not found")
+            self._job_flags.setdefault(jid, {"pause": False, "cancel": False})["cancel"] = True
+            if rec["status"] in ("queued", "paused", "failed"):
+                rec["status"] = "cancelled"
+                rec["stage_label"] = "Cancelled by user"
+            else:
+                rec["stage_label"] = "Cancelling..."
+            return json.loads(json.dumps(rec))
+
+    def retry_job(self, job_id: str) -> Dict[str, Any]:
+        return self.resume_job(job_id)
+
+    def get_job(self, job_id: str) -> Dict[str, Any]:
+        jid = sanitize_id(job_id)
+        with self._lock:
+            rec = self._jobs.get(jid)
+            if not rec:
+                raise KeyError("Job not found")
+            return json.loads(json.dumps(rec))
+
+    def _save_window_state(self, proj_dir: str, state: Dict[str, Any]) -> None:
+        with open(os.path.join(proj_dir, "window_state.json"), "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+
+    def _load_window_state(self, proj_dir: str) -> Dict[str, Any]:
+        path = os.path.join(proj_dir, "window_state.json")
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        return {}
+
+    def _execute_job(self, job_id: str, ckpt_path: str) -> None:
+        with self._lock:
+            rec = self._jobs[job_id]
+            rec["status"] = "running"
+            rec["stage_label"] = "Synthesizing Continuous Neural Windows"
+            pid = rec["project_id"]
+            fail_idx = rec.get("simulate_fail_scene_index")
+            only_scene = rec.get("only_scene_id")
+            width = rec["width"]
+            height = rec["height"]
+            fps = rec.get("fps", 24)
+            default_camera = rec.get("camera_preset", "dolly_movement")
+            color_grade = rec.get("color_grade", "teal_orange")
+            ambient_kind = rec.get("ambient_kind", "mountain_wind")
+            music_mood = rec.get("music_mood", "ambient_cinema")
+            dur_cap = max(2, int(rec.get("per_window_duration_cap", 4)))
+
+        try:
+            plan = self.orchestrator.load_storyboard(pid)
+            proj_dir = os.path.join(self.storage_dir, pid)
+            ref_path = None
+            for ext in (".ppm", ".png", ".jpg"):
+                cand = os.path.join(proj_dir, f"reference_input{ext}")
+                if os.path.exists(cand):
+                    ref_path = cand
+                    break
+
+            world_mgr = FLWorldMemory(os.path.join(proj_dir, "world_memory.json"))
+            world_state = world_mgr.load()
+            win_state = self._load_window_state(proj_dir)
+            prev_tail_rgb = win_state.get("last_tail_rgb")
+            audio_offset = float(win_state.get("audio_offset_sec", 0.0))
+
+            motion_file = os.path.join(proj_dir, "long_motion.json")
+            motion_list = []
+            if os.path.exists(motion_file):
+                with open(motion_file, "r", encoding="utf-8") as mfh:
+                    motion_list = json.load(mfh)
+
+            for idx, sc in enumerate(plan.scenes):
+                # Check cooperative Pause / Cancel flags before each window
+                with self._lock:
+                    flags = self._job_flags.get(job_id, {})
+                    want_cancel = flags.get("cancel", False)
+                    want_pause = flags.get("pause", False)
+                if want_cancel:
+                    with self._lock:
+                        rec["status"] = "cancelled"
+                        rec["stage_label"] = "Cancelled by user"
+                    return
+                if want_pause:
+                    done_so_far = sum(1 for s in plan.scenes if s.status == "completed")
+                    with self._lock:
+                        rec["status"] = "paused"
+                        rec["stage_label"] = f"Paused cleanly after {done_so_far}/{len(plan.scenes)} windows"
+                        rec["completed_scenes"] = done_so_far
+                    return
+
+                if only_scene and sc.scene_id != only_scene:
+                    continue
+                if sc.status == "completed" and sc.clip_path and os.path.exists(sc.clip_path) and not only_scene:
+                    continue
+
+                if fail_idx is not None and idx == int(fail_idx):
+                    sc.status = "failed"
+                    sc.retry_count += 1
+                    self.orchestrator.save_storyboard(plan)
+                    with self._lock:
+                        rec["status"] = "failed"
+                        rec["stage_label"] = f"Window {idx + 1} Error (Retryable)"
+                        rec["error_message"] = f"Scene {idx + 1} inference error (retryable)."
+                        rec["scenes"] = [s.to_dict() for s in plan.scenes]
+                    return
+
+                sc.status = "running"
+                with self._lock:
+                    rec["current_window"] = idx + 1
+                    rec["stage_label"] = f"Generating Window {idx + 1}/{len(plan.scenes)} • FL-SpatialNet + FL-TemporalNet"
+                    rec["scenes"] = [s.to_dict() for s in plan.scenes]
+
+                clip_out = os.path.join(proj_dir, f"{sc.scene_id}.mp4")
+                cam_id = sc.camera_motion if sc.camera_motion in CINEMATIC_CAMERAS else default_camera
+                win_dur = min(dur_cap, max(2, sc.duration_sec))
+
+                vec = None
+                if idx < len(motion_list) and isinstance(motion_list[idx].get("motion_vector"), list):
+                    from fl_vision.model.fl_conditioning import MotionControlVector
+                    mv = motion_list[idx]["motion_vector"]
+                    if len(mv) == 4:
+                        vec = MotionControlVector(mv[0], mv[1], mv[2], mv[3])
+
+                # Automatic recovery (1 internal retry on transient runtime error)
+                inf_res = None
+                last_err: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        inf_res = run_learned_micro_inference(
+                            checkpoint_path=ckpt_path,
+                            prompt=sc.visual_prompt,
+                            output_mp4_path=clip_out,
+                            duration_sec=win_dur,
+                            fps=fps,
+                            export_width=width,
+                            export_height=height,
+                            ref_image_path=ref_path,
+                            camera_preset=cam_id,
+                            color_grade=color_grade,
+                            include_cinematic_audio=True,
+                            ambient_kind=ambient_kind,
+                            music_mood=music_mood,
+                            motion=vec,
+                            transition_in=sc.transition_in,
+                            prev_tail_rgb=prev_tail_rgb,
+                            world_palette_rgb=world_state.baseline_palette_rgb if world_state else None,
+                            subtitle_cue=sc.subtitle_text,
+                            audio_time_offset_sec=audio_offset,
+                        )
+                        if inf_res.mp4_valid:
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        last_err = exc
+                        sc.retry_count += 1
+                if inf_res is None or not inf_res.mp4_valid:
+                    raise RuntimeError(f"Window {sc.scene_id} failed after retry: {last_err}")
+
+                audio_offset += float(win_dur)
+                if inf_res.tail_frame_rgb:
+                    prev_tail_rgb = inf_res.tail_frame_rgb
+                    if world_state is not None:
+                        world_state = world_mgr.update_from_rgb_frame(world_state, prev_tail_rgb)
+
+                self._save_window_state(
+                    proj_dir,
+                    {
+                        "last_completed_index": idx,
+                        "audio_offset_sec": audio_offset,
+                        "last_tail_rgb": prev_tail_rgb,
+                    },
+                )
+
+                sc.clip_path = clip_out
+                sc.status = "completed"
+                self.orchestrator.save_storyboard(plan)
+
+                done = sum(1 for s in plan.scenes if s.status == "completed")
+                with self._lock:
+                    rec["completed_scenes"] = done
+                    rec["progress"] = round(done / max(1, len(plan.scenes)) * 0.9, 3)
+                    if world_state is not None:
+                        rec["world_memory_summary"] = world_state.summary()
+                    rec["scenes"] = [s.to_dict() for s in plan.scenes]
+
+            clip_paths = [s.clip_path for s in plan.scenes if s.clip_path and os.path.exists(s.clip_path)]
+            if len(clip_paths) == len(plan.scenes) and clip_paths:
+                with self._lock:
+                    rec["stage_label"] = "Finalizing Continuous MP4 & Running QC Inspection"
+                final_mp4 = os.path.join(proj_dir, "final_export.mp4")
+                if len(clip_paths) == 1:
+                    with open(clip_paths[0], "rb") as src, open(final_mp4, "wb") as dst:
+                        dst.write(src.read())
+                else:
+                    self.render_engine.concat_scenes_ffmpeg(clip_paths, final_mp4)
+                if not validate_mp4_container(final_mp4):
+                    raise RuntimeError("Final assembled MP4 failed validation.")
+                ckpt_sha = self.get_checkpoint_sha(ckpt_path)
+                qc = inspect_video_quality(
+                    final_mp4,
+                    native_width=32,
+                    native_height=32,
+                    ref_image_ppm=ref_path,
+                    hardware_used="cpu",
+                    checkpoint_sha256=ckpt_sha,
+                )
+                qc_path = os.path.join(proj_dir, "qc_report.json")
+                with open(qc_path, "w", encoding="utf-8") as qfh:
+                    json.dump(qc.to_dict(), qfh, indent=2)
+                with self._lock:
+                    rec["export_ready"] = True
+                    rec["status"] = "completed"
+                    rec["stage_label"] = "Completed & Verified"
+                    rec["progress"] = 1.0
+                    rec["native_model_resolution"] = qc.native_model_resolution
+                    rec["upscaled_resolution"] = qc.upscaled_resolution
+                    rec["final_encoded_resolution"] = qc.final_encoded_resolution
+                    rec["qc_report"] = qc.to_dict()
+            else:
+                with self._lock:
+                    rec["status"] = "completed"
+                    rec["stage_label"] = "Window Completed"
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                rec["status"] = "failed"
+                rec["stage_label"] = "Failed"
+                rec["error_message"] = str(exc)
+
+
+def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+            return
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorize(self) -> bool:
+            ip = self.client_address[0] if self.client_address else "unknown"
+            if not state.limiter.allow(ip):
+                self._send_json(429, {"detail": "Rate limit exceeded"})
+                return False
+            auth = self.headers.get("Authorization", "")
+            if not verify_bearer_token(auth, state.expected_token):
+                self._send_json(401, {"detail": "Unauthorized worker token"})
+                return False
+            return True
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_BODY_BYTES:
+                raise ValueError("Invalid or oversized payload.")
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._authorize():
+                return
+            path = self.path.split("?", 1)[0]
+            try:
+                if path == "/api/v1/health":
+                    self._send_json(200, state.health_payload())
+                elif path.startswith("/api/v1/jobs/"):
+                    job_id = path.split("/api/v1/jobs/", 1)[1]
+                    self._send_json(200, state.get_job(job_id))
+                elif path.startswith("/api/v1/exports/") and path.endswith("/qc"):
+                    pid = sanitize_id(path[len("/api/v1/exports/") : -len("/qc")])
+                    qc_path = os.path.join(state.storage_dir, pid, "qc_report.json")
+                    if os.path.exists(qc_path):
+                        with open(qc_path, "r", encoding="utf-8") as qfh:
+                            self._send_json(200, json.load(qfh))
+                        return
+                    mp4_path = os.path.join(state.storage_dir, pid, "final_export.mp4")
+                    if not os.path.exists(mp4_path):
+                        self._send_json(404, {"detail": "Final MP4 export not found"})
+                        return
+                    self._send_json(200, inspect_video_quality(mp4_path).to_dict())
+                elif path.startswith("/api/v1/exports/"):
+                    pid = sanitize_id(path.split("/api/v1/exports/", 1)[1])
+                    mp4_path = os.path.join(state.storage_dir, pid, "final_export.mp4")
+                    if not os.path.exists(mp4_path):
+                        self._send_json(404, {"detail": "Final MP4 export not found"})
+                        return
+                    size = os.path.getsize(mp4_path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(mp4_path, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                else:
+                    self._send_json(404, {"detail": "Not found"})
+            except KeyError:
+                self._send_json(404, {"detail": "Resource not found"})
+            except ValueError as err:
+                self._send_json(400, {"detail": str(err)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._authorize():
+                return
+            path = self.path.split("?", 1)[0]
+            try:
+                if path == "/api/v1/generate":
+                    body = self._read_json()
+                    self._send_json(202, state.generate_unified(body))
+                elif path == "/api/v1/storyboard":
+                    body = self._read_json()
+                    self._send_json(200, state.submit_project(body))
+                elif path == "/api/v1/projects/submit":
+                    body = self._read_json()
+                    self._send_json(200, state.submit_project(body))
+                elif path == "/api/v1/jobs/start":
+                    body = self._read_json()
+                    self._send_json(202, state.start_job(body))
+                elif path.startswith("/api/v1/jobs/") and path.endswith("/pause"):
+                    job_id = path[len("/api/v1/jobs/") : -len("/pause")]
+                    self._send_json(200, state.pause_job(job_id))
+                elif path.startswith("/api/v1/jobs/") and path.endswith("/resume"):
+                    job_id = path[len("/api/v1/jobs/") : -len("/resume")]
+                    self._send_json(202, state.resume_job(job_id))
+                elif path.startswith("/api/v1/jobs/") and path.endswith("/cancel"):
+                    job_id = path[len("/api/v1/jobs/") : -len("/cancel")]
+                    self._send_json(200, state.cancel_job(job_id))
+                elif path.startswith("/api/v1/jobs/") and path.endswith("/retry"):
+                    job_id = path[len("/api/v1/jobs/") : -len("/retry")]
+                    self._send_json(202, state.retry_job(job_id))
+                else:
+                    self._send_json(404, {"detail": "Not found"})
+            except KeyError:
+                self._send_json(404, {"detail": "Resource not found"})
+            except ValueError as err:
+                self._send_json(400, {"detail": str(err)})
+            except RuntimeError as err:
+                self._send_json(503, {"detail": str(err)})
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def create_app():
+    from fastapi import FastAPI, Header, HTTPException, Request
+    from fastapi.responses import FileResponse
+
+    storage_dir = os.environ.get("FL_STORAGE_DIR", "./fl_worker_storage")
+    ckpt_dir = os.environ.get("FL_CHECKPOINT_DIR", "./checkpoints")
+    expected_token = os.environ.get("FL_WORKER_TOKEN", "")
+    rate_limit = int(os.environ.get("FL_RATE_LIMIT_PER_MIN", "120"))
+    state = WorkerRuntimeState(storage_dir, ckpt_dir, expected_token, rate_limit)
+
+    app = FastAPI(title="FL-Vision Engine 1.0 Worker", version="1.0.0")
+
+    def enforce(request: Request, authorization: str = ""):
+        ip = request.client.host if request.client else "unknown"
+        if not state.limiter.allow(ip):
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        if not verify_bearer_token(authorization, expected_token):
+            raise HTTPException(status_code=401, detail="Unauthorized worker token")
+
+    @app.get("/api/v1/health")
+    def health(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        return state.health_payload()
+
+    @app.post("/api/v1/generate")
+    async def generate_unified(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.generate_unified(await request.json())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/v1/storyboard")
+    async def build_storyboard(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        return state.submit_project(await request.json())
+
+    @app.post("/api/v1/projects/submit")
+    async def submit_project(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        return state.submit_project(await request.json())
+
+    @app.post("/api/v1/jobs/start")
+    async def start_job(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.start_job(await request.json())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/v1/jobs/{job_id}")
+    def get_job(job_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.get_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+
+    @app.post("/api/v1/jobs/{job_id}/pause")
+    def pause_job(job_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.pause_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+
+    @app.post("/api/v1/jobs/{job_id}/resume")
+    def resume_job(job_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.resume_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.cancel_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+
+    @app.post("/api/v1/jobs/{job_id}/retry")
+    def retry_job(job_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.retry_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+
+    @app.get("/api/v1/exports/{project_id}/qc")
+    def get_export_qc(project_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        pid = sanitize_id(project_id)
+        qc_path = os.path.join(state.storage_dir, pid, "qc_report.json")
+        if os.path.exists(qc_path):
+            with open(qc_path, "r", encoding="utf-8") as qfh:
+                return json.load(qfh)
+        mp4_path = os.path.join(state.storage_dir, pid, "final_export.mp4")
+        if not os.path.exists(mp4_path):
+            raise HTTPException(status_code=404, detail="Final MP4 export not found")
+        return inspect_video_quality(mp4_path).to_dict()
+
+    @app.get("/api/v1/exports/{project_id}")
+    def download_export(project_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        pid = sanitize_id(project_id)
+        mp4_path = os.path.join(state.storage_dir, pid, "final_export.mp4")
+        if not os.path.exists(mp4_path):
+            raise HTTPException(status_code=404, detail="Final MP4 export not found")
+        return FileResponse(mp4_path, media_type="video/mp4", filename=f"{pid}.mp4")
+
+    return app
+
+
+if __name__ == "__main__":
+    host = os.environ.get("FL_WORKER_HOST", "127.0.0.1")
+    port = int(os.environ.get("FL_WORKER_PORT", "8787"))
+    token = os.environ.get("FL_WORKER_TOKEN", "dev-local-token")
+    storage = os.environ.get("FL_STORAGE_DIR", "./fl_worker_storage")
+    ckpts = os.environ.get("FL_CHECKPOINT_DIR", "./checkpoints")
+    runtime = WorkerRuntimeState(storage, ckpts, token)
+    srv = create_stdlib_server(host, port, runtime)
+    print(f"FL-Vision Worker listening on http://{host}:{port} (learned_model_ready={runtime.get_active_learned_checkpoint() is not None})")
+    srv.serve_forever()

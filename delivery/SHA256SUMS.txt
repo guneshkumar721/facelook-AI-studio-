@@ -1,0 +1,4 @@
+bfaf4deac7b9edeec97f101558edded0a0c044f82a7fa967d1a664a5910237f5  facelook-vision-debug.apk
+69273c3fb90e65eea0d591835a1d528c66278f7c71ec6e315e298a19d098344e  facelook-vision-source.zip
+9f1731b89f20901a934395b2b1ce92e456ec0fe7a9ee3cb83f7ffa7e65c7eb70  sample-text-to-video.mp4
+2d106c8ac87e0e91d88f1a2589b6b1444bcb0819e724c179e1e75aa4d9d8e744  sample-image-to-video.mp4

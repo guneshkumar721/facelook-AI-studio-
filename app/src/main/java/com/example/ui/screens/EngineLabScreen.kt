@@ -1,0 +1,334 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.ModelTraining
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.example.data.local.ModelVersionEntity
+import com.example.data.local.TrainingJobEntity
+import com.example.data.model.HardwareCapabilities
+import com.example.data.preferences.StudioSettings
+import com.example.data.remote.WorkerHealthResponse
+import com.example.ui.components.GradientSectionBanner
+import com.example.ui.components.StudioBadge
+import com.example.ui.theme.AmberWarn
+import com.example.ui.theme.CyanPulse
+import com.example.ui.theme.EmeraldReady
+
+@Composable
+fun EngineLabScreen(
+    models: List<ModelVersionEntity>,
+    trainingJobs: List<TrainingJobEntity>,
+    hardwareCaps: HardwareCapabilities,
+    settings: StudioSettings,
+    workerHealth: WorkerHealthResponse?,
+    isBusy: Boolean,
+    onQueueTrainingJob: (String, Int, Int) -> Unit,
+    onSaveWorkerSettings: (String, String) -> Unit,
+    onTestWorkerConnection: () -> Unit,
+    onRefreshHardware: () -> Unit,
+    onToggleDarkTheme: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+
+    Column(modifier = modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        TabRow(selectedTabIndex = selectedTab, modifier = Modifier.widthIn(max = 760.dp)) {
+            Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Models") })
+            Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Training") })
+            Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Compute & Settings") })
+        }
+
+        when (selectedTab) {
+            0 -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    item {
+                        GradientSectionBanner(
+                            badge = "FL-VISION ENGINE 1.0 • MODEL REGISTRY",
+                            title = "Model Ownership & Status",
+                            subtitle = "Transparently tracks FaceLook-owned architectures vs baseline runtime synthesizers. Untrained weights are never marked production-ready.",
+                            modifier = Modifier.widthIn(max = 720.dp)
+                        )
+                    }
+                    items(models, key = { it.id }) { m ->
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("${m.name} v${m.version}", style = MaterialTheme.typography.titleMedium)
+                                    StudioBadge(
+                                        text = if (m.isTrained) "Ready" else "Untrained",
+                                        accentColor = if (m.isTrained) EmeraldReady else AmberWarn
+                                    )
+                                }
+                                Text(m.architecture, style = MaterialTheme.typography.labelMedium, color = CyanPulse)
+                                Text(
+                                    text = "Ownership: ${m.ownership} (${m.licenseSpdx}) • Quantization: ${m.quantization}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(m.notes, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+                }
+            }
+            1 -> {
+                var datasetName by remember { mutableStateOf("OpenVid-Custom-Subset") }
+                var sampleCount by remember { mutableStateOf("250") }
+                var epochs by remember { mutableStateOf("10") }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    item {
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.ModelTraining, contentDescription = null, tint = CyanPulse)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("FL-DiT 1.0 Training Plan Builder", style = MaterialTheme.typography.titleMedium)
+                                }
+                                Text(
+                                    text = "Prepare dataset manifests with `fl_vision.data.dataset_tools` and execute rectified-flow training on your own GPU host.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = datasetName,
+                                    onValueChange = { datasetName = it },
+                                    label = { Text("Dataset Name") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = sampleCount,
+                                        onValueChange = { sampleCount = it.filter { ch -> ch.isDigit() } },
+                                        label = { Text("Clips") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = epochs,
+                                        onValueChange = { epochs = it.filter { ch -> ch.isDigit() } },
+                                        label = { Text("Epochs") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        onQueueTrainingJob(
+                                            datasetName,
+                                            sampleCount.toIntOrNull() ?: 100,
+                                            epochs.toIntOrNull() ?: 10
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth().testTag("queue_training_job_btn")
+                                ) {
+                                    Text("Register Dataset Training Plan")
+                                }
+                            }
+                        }
+                    }
+                    items(trainingJobs, key = { it.id }) { job ->
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(job.datasetName, style = MaterialTheme.typography.titleMedium)
+                                    StudioBadge(text = job.status, accentColor = AmberWarn)
+                                }
+                                Text(
+                                    text = "${job.sampleCount} clips • ${job.completedEpochs}/${job.targetEpochs} epochs • Target: ${job.targetModelVersion}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CyanPulse
+                                )
+                                Text(job.notes, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+            2 -> {
+                var workerUrl by remember { mutableStateOf(settings.workerBaseUrl) }
+                var workerToken by remember { mutableStateOf(settings.workerToken) }
+                LaunchedEffect(settings.workerBaseUrl, settings.workerToken) {
+                    workerUrl = settings.workerBaseUrl
+                    workerToken = settings.workerToken
+                }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    item {
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Memory, contentDescription = null, tint = CyanPulse)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Android Hardware Capability Probe", style = MaterialTheme.typography.titleMedium)
+                                }
+                                Text(hardwareCaps.summary, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "Vulkan: ${hardwareCaps.vulkanSupported} • H.264 Encoder: ${hardwareCaps.hardwareAvcEncoderName ?: "Software"}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CyanPulse
+                                )
+                                OutlinedButton(onClick = onRefreshHardware) {
+                                    Text("Re-Probe Device Capabilities")
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.CloudDone, contentDescription = null, tint = CyanPulse)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Self-Hosted Zero-Budget GPU Worker", style = MaterialTheme.typography.titleMedium)
+                                }
+                                OutlinedTextField(
+                                    value = workerUrl,
+                                    onValueChange = { workerUrl = it },
+                                    label = { Text("Worker Base URL (e.g. http://10.0.2.2:8787)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth().testTag("worker_url_input")
+                                )
+                                OutlinedTextField(
+                                    value = workerToken,
+                                    onValueChange = { workerToken = it },
+                                    label = { Text("Bearer Token (FL_WORKER_TOKEN)") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth().testTag("worker_token_input")
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    OutlinedButton(
+                                        onClick = { onSaveWorkerSettings(workerUrl, workerToken) },
+                                        modifier = Modifier.weight(1f).testTag("save_worker_btn")
+                                    ) {
+                                        Text("Save")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onSaveWorkerSettings(workerUrl, workerToken)
+                                            onTestWorkerConnection()
+                                        },
+                                        enabled = !isBusy,
+                                        modifier = Modifier.weight(1f).testTag("test_worker_btn")
+                                    ) {
+                                        Text("Test Health")
+                                    }
+                                }
+                                if (workerHealth != null) {
+                                    StudioBadge(
+                                        text = "Online: ${workerHealth.capabilities.deviceName} (${workerHealth.capabilities.backend})",
+                                        accentColor = EmeraldReady
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("Cinema Dark Studio Theme", style = MaterialTheme.typography.titleMedium)
+                                    Text("Obsidian & Cyan high-contrast grading UI", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(
+                                    checked = settings.darkTheme,
+                                    onCheckedChange = onToggleDarkTheme,
+                                    modifier = Modifier.testTag("theme_toggle_switch")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

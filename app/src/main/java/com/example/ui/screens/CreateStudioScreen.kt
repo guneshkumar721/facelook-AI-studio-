@@ -1,0 +1,561 @@
+package com.example.ui.screens
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.model.AmbientSoundPreset
+import com.example.data.model.AspectRatioPreset
+import com.example.data.model.CameraMotionPreset
+import com.example.data.model.ColorGradePreset
+import com.example.data.model.FpsPreset
+import com.example.data.model.HardwareCapabilities
+import com.example.data.model.ProjectMode
+import com.example.data.model.ResolutionPreset
+import com.example.data.model.VisualStylePreset
+import com.example.data.model.VoiceLanguage
+import com.example.data.remote.WorkerHealthResponse
+import com.example.engine.FlCinemaEngine
+import com.example.ui.components.GradientSectionBanner
+import com.example.ui.theme.AmberWarn
+import kotlin.math.ceil
+
+@Composable
+fun CreateStudioScreen(
+    initialMode: ProjectMode,
+    initialMinutes: Int,
+    hardwareCaps: HardwareCapabilities,
+    workerHealth: WorkerHealthResponse?,
+    isBusy: Boolean,
+    onGenerateContinuousFilm: (
+        title: String,
+        prompt: String,
+        mode: ProjectMode,
+        targetMinutes: Int,
+        sceneDurationSec: Int,
+        resolution: ResolutionPreset,
+        aspectRatio: AspectRatioPreset,
+        visualStyle: VisualStylePreset,
+        voiceLanguage: VoiceLanguage,
+        musicMood: String,
+        referenceImageUri: String?,
+        cameraMotion: CameraMotionPreset?,
+        fps: FpsPreset,
+        colorGrade: ColorGradePreset,
+        ambientSound: AmbientSoundPreset
+    ) -> Unit,
+    onCreateStoryboard: (
+        title: String,
+        prompt: String,
+        mode: ProjectMode,
+        targetMinutes: Int,
+        sceneDurationSec: Int,
+        resolution: ResolutionPreset,
+        aspectRatio: AspectRatioPreset,
+        visualStyle: VisualStylePreset,
+        voiceLanguage: VoiceLanguage,
+        musicMood: String,
+        referenceImageUri: String?,
+        cameraMotion: CameraMotionPreset?,
+        fps: FpsPreset,
+        colorGrade: ColorGradePreset,
+        ambientSound: AmbientSoundPreset
+    ) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var mode by rememberSaveable { mutableStateOf(initialMode) }
+    var targetMinutes by rememberSaveable { mutableIntStateOf(initialMinutes) }
+    var sceneDurationSec by rememberSaveable { mutableIntStateOf(12) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var resolution by rememberSaveable { mutableStateOf(ResolutionPreset.SD_480) }
+    var aspectRatio by rememberSaveable { mutableStateOf(AspectRatioPreset.LANDSCAPE_16_9) }
+    var fps by rememberSaveable { mutableStateOf(FpsPreset.FPS_24) }
+    var visualStyle by rememberSaveable { mutableStateOf(VisualStylePreset.CINEMATIC_REALISM) }
+    var colorGrade by rememberSaveable { mutableStateOf(ColorGradePreset.TEAL_ORANGE) }
+    var voiceLanguage by rememberSaveable { mutableStateOf(VoiceLanguage.ENGLISH) }
+    var ambientSound by rememberSaveable { mutableStateOf(AmbientSoundPreset.MOUNTAIN_WIND) }
+    var musicMood by rememberSaveable { mutableStateOf("Ambient Cinema") }
+    var cameraMotion by rememberSaveable { mutableStateOf(CameraMotionPreset.DOLLY_MOVEMENT) }
+    var referenceImageUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var lockedNotice by remember { mutableStateOf<String?>(null) }
+
+    val resolutionStates = remember(hardwareCaps, workerHealth) {
+        FlCinemaEngine.evaluateResolutionAvailability(hardwareCaps, workerHealth)
+    }
+
+    LaunchedEffect(initialMode, initialMinutes) {
+        mode = initialMode
+        targetMinutes = initialMinutes
+    }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        referenceImageUri = uri?.toString()
+    }
+
+    val estimatedScenes = ceil((targetMinutes * 60.0) / sceneDurationSec.toDouble()).toInt()
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize().testTag("create_studio_list"),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        item {
+            GradientSectionBanner(
+                badge = "FL-VISION ENGINE 1.0 • ONE PROMPT → ONE CONTINUOUS FILM",
+                title = "Unified AI Film Studio",
+                subtitle = "Enter one prompt (+ optional photo), pick up to 30 minutes & 480p–4K tier, and tap Generate. FaceLook handles context, continuity, audio & MP4 assembly automatically.",
+                modifier = Modifier.widthIn(max = 720.dp)
+            )
+        }
+
+        item {
+            Column(modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
+                Text("Generation Mode", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProjectMode.entries.forEach { entry ->
+                        FilterChip(
+                            selected = mode == entry,
+                            onClick = { mode = entry },
+                            label = { Text(entry.label) },
+                            modifier = Modifier.testTag("mode_chip_${entry.id}")
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text("Project Title") },
+                        placeholder = { Text("e.g., Dawn Over the Karakoram") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("project_title_input")
+                    )
+
+                    OutlinedTextField(
+                        value = prompt,
+                        onValueChange = { prompt = it },
+                        label = { Text("Story / Visual Prompt") },
+                        placeholder = {
+                            Text("Describe characters, environment, lighting, camera movement, and narrative beats...")
+                        },
+                        minLines = 4,
+                        maxLines = 7,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("project_prompt_input")
+                    )
+
+                    if (mode == ProjectMode.IMAGE_TO_VIDEO || referenceImageUri != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                modifier = Modifier.testTag("pick_reference_image_btn")
+                            ) {
+                                Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (referenceImageUri == null) "Upload Source Image" else "Change Image")
+                            }
+                            if (referenceImageUri != null) {
+                                AsyncImage(
+                                    model = referenceImageUri,
+                                    contentDescription = "Selected Image-to-Video source frame",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(MaterialTheme.shapes.small)
+                                )
+                            }
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                mode = ProjectMode.IMAGE_TO_VIDEO
+                                photoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier.testTag("attach_image_optional_btn")
+                        ) {
+                            Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Attach Reference Image (Optional I2V)")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Project Length: $targetMinutes min ($estimatedScenes scenes @ ${sceneDurationSec}s)",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(1, 5, 10, 15, 20, 30).forEach { mins ->
+                            FilterChip(
+                                selected = targetMinutes == mins,
+                                onClick = { targetMinutes = mins },
+                                label = { Text("${mins}m") },
+                                modifier = Modifier.testTag("duration_chip_${mins}m")
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Scene Duration: ${sceneDurationSec}s per clip",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Slider(
+                        value = sceneDurationSec.toFloat(),
+                        onValueChange = { sceneDurationSec = it.toInt() },
+                        valueRange = 4f..20f,
+                        steps = 15,
+                        modifier = Modifier.testTag("scene_duration_slider")
+                    )
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Resolution (Hardware-Gated 480p–4K)", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        resolutionStates.forEach { state ->
+                            val res = state.preset
+                            FilterChip(
+                                selected = resolution == res,
+                                onClick = {
+                                    if (state.isSupported) {
+                                        resolution = res
+                                        lockedNotice = state.reason
+                                    } else {
+                                        lockedNotice = "${res.label}: ${state.reason}"
+                                    }
+                                },
+                                leadingIcon = if (!state.isSupported) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = "Locked resolution",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
+                                label = { Text(if (state.isSupported) res.label else "${res.id} (Locked)") },
+                                modifier = Modifier.testTag("res_chip_${res.id}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Tap any locked HD/4K tier to inspect exact GPU & trained FL-DiT requirements.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        if (!lockedNotice.isNullOrBlank()) {
+            item(key = "resolution_gate_notice_item") {
+                Card(
+                    modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    border = BorderStroke(1.dp, AmberWarn.copy(alpha = 0.6f))
+                ) {
+                    Text(
+                        text = lockedNotice!!,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AmberWarn,
+                        modifier = Modifier.padding(12.dp).testTag("resolution_gate_notice")
+                    )
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Aspect Ratio & Frame Rate (FPS)", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AspectRatioPreset.entries.forEach { ar ->
+                            FilterChip(
+                                selected = aspectRatio == ar,
+                                onClick = { aspectRatio = ar },
+                                label = { Text(ar.label) }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FpsPreset.entries.forEach { fpsOpt ->
+                            FilterChip(
+                                selected = fps == fpsOpt,
+                                onClick = { fps = fpsOpt },
+                                label = { Text(fpsOpt.label) },
+                                modifier = Modifier.testTag("fps_chip_${fpsOpt.fps}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Visual Style & Color Grading", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VisualStylePreset.entries.forEach { st ->
+                            FilterChip(
+                                selected = visualStyle == st,
+                                onClick = { visualStyle = st },
+                                label = { Text(st.label) }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ColorGradePreset.entries.forEach { grade ->
+                            FilterChip(
+                                selected = colorGrade == grade,
+                                onClick = { colorGrade = grade },
+                                label = { Text(grade.label) },
+                                modifier = Modifier.testTag("grade_chip_${grade.id}")
+                            )
+                        }
+                    }
+
+                    Text("FL-Cinema Camera Controls (10 Shots)", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CameraMotionPreset.entries.forEach { cam ->
+                            FilterChip(
+                                selected = cameraMotion == cam,
+                                onClick = { cameraMotion = cam },
+                                label = { Text(cam.label) },
+                                modifier = Modifier.testTag("camera_chip_${cam.id}")
+                            )
+                        }
+                    }
+
+                    Text("FL-Voice, Ambient FX & Music Bed", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VoiceLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = voiceLanguage == lang,
+                                onClick = { voiceLanguage = lang },
+                                label = { Text(lang.label) }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AmbientSoundPreset.entries.forEach { amb ->
+                            FilterChip(
+                                selected = ambientSound == amb,
+                                onClick = { ambientSound = amb },
+                                label = { Text(amb.label) },
+                                modifier = Modifier.testTag("ambient_chip_${amb.id}")
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("Ambient Cinema", "Orchestral Pulse", "Calm Acoustic", "No Music").forEach { mood ->
+                            FilterChip(
+                                selected = musicMood == mood,
+                                onClick = { musicMood = mood },
+                                label = { Text(mood) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Column(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = {
+                        onGenerateContinuousFilm(
+                            title,
+                            prompt,
+                            mode,
+                            targetMinutes,
+                            sceneDurationSec,
+                            resolution,
+                            aspectRatio,
+                            visualStyle,
+                            voiceLanguage,
+                            musicMood,
+                            referenceImageUri,
+                            cameraMotion,
+                            fps,
+                            colorGrade,
+                            ambientSound
+                        )
+                    },
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("generate_continuous_btn"),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isBusy) "Starting Continuous Film..." else "Generate Continuous Film (${targetMinutes}m • ${resolution.id})")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        onCreateStoryboard(
+                            title,
+                            prompt,
+                            mode,
+                            targetMinutes,
+                            sceneDurationSec,
+                            resolution,
+                            aspectRatio,
+                            visualStyle,
+                            voiceLanguage,
+                            musicMood,
+                            referenceImageUri,
+                            cameraMotion,
+                            fps,
+                            colorGrade,
+                            ambientSound
+                        )
+                    },
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("generate_storyboard_btn")
+                ) {
+                    Text(if (isBusy) "Preparing Plan..." else "Plan & Inspect Internal Windows ($estimatedScenes)")
+                }
+            }
+        }
+    }
+}
