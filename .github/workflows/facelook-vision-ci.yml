@@ -41,27 +41,37 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Accept Android SDK Licenses & Restore Debug Keystore
+      - name: Accept Android SDK Licenses & Prepare Debug Keystore
         run: |
           mkdir -p ~/.android
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           fi
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -noprompt -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
+          ls -lh debug.keystore
 
       - name: Run Android Unit, Robolectric & Compose Tests + Build Debug APK
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleDebug
 
       - name: Refresh Delivery Bundle
         run: |
           mkdir -p delivery
           cp app/build/outputs/apk/debug/app-debug.apk delivery/facelook-vision-debug.apk
-          zip -r delivery/facelook-vision-source.zip \
-            app fl_vision_engine gradle docs .github build.gradle.kts settings.gradle.kts \
-            gradle.properties metadata.json README.md debug.keystore.base64 .gitignore .env.example \
-            -x "*/build/*" "*/.gradle/*" "*/__pycache__/*"
+          ZIP_ITEMS=(app fl_vision_engine gradle docs .github build.gradle.kts settings.gradle.kts gradle.properties metadata.json)
+          for opt in README.md debug.keystore.base64 .gitignore .env.example; do
+            [ -e "$opt" ] && ZIP_ITEMS+=("$opt")
+          done
+          rm -f delivery/facelook-vision-source.zip
+          zip -r delivery/facelook-vision-source.zip "${ZIP_ITEMS[@]}" -x "*/build/*" "*/.gradle/*" "*/__pycache__/*"
           (cd delivery && sha256sum facelook-vision-debug.apk facelook-vision-source.zip sample-text-to-video.mp4 sample-image-to-video.mp4 > SHA256SUMS.txt)
 
       - name: Upload Downloadable Android APK Artifact
