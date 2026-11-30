@@ -241,9 +241,11 @@ class MasterUnifiedPipelineTest {
     @Test
     fun `cuj single click generate continuous film navigates to timeline and shows unified controls`() {
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("dashboard_list").performScrollToNode(hasTestTag("dash_long_video_btn"))
         composeRule.onNodeWithTag("dash_long_video_btn").performClick()
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("project_title_input"))
         composeRule.onNodeWithTag("project_title_input").performTextInput("Single Prompt 30m Film")
         composeRule.onNodeWithTag("project_prompt_input").performTextInput("Sunlight slowly illuminates an alpine valley and turquoise river.")
         composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("generate_continuous_btn"))

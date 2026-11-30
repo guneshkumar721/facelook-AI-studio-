@@ -260,6 +260,11 @@ fun EngineLabScreen(
                                     Spacer(Modifier.width(8.dp))
                                     Text("Self-Hosted Zero-Budget GPU Worker", style = MaterialTheme.typography.titleMedium)
                                 }
+                                Text(
+                                    text = "Required for native 720p HD (>=6 GB VRAM) and 1080p Full HD (>=12 GB VRAM) FL-DiT synthesis. Without a connected GPU worker, FaceLook runs honestly in 480p CPU/on-device mode.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 OutlinedTextField(
                                     value = workerUrl,
                                     onValueChange = { workerUrl = it },

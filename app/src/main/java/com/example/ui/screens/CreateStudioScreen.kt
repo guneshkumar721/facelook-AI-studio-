@@ -337,7 +337,7 @@ fun CreateStudioScreen(
                         }
                     }
                     Text(
-                        text = "Tap any locked HD/4K tier to inspect exact GPU & trained FL-DiT requirements.",
+                        text = "On-device CPU/FL-Tiny supports 480p SD preview only. Native 720p–1080p Full HD requires an online Self-Hosted GPU Worker with trained FL-DiT 1.0 (>=12 GB VRAM). Tap any locked tier to inspect exact requirements.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
