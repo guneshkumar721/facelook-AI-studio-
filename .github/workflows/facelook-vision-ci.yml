@@ -16,11 +16,11 @@ jobs:
       - name: Checkout FaceLook Vision AI
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -30,9 +30,10 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Verify Python Engine Syntax & Unit/Cinema Tests
+      - name: Verify Python Engine Syntax, Checkpoint & Unit/Cinema Tests
         run: |
-          python3 -m compileall fl_vision_engine/fl_vision
+          python3 -m compileall -q fl_vision_engine/fl_vision
+          PYTHONPATH=fl_vision_engine python3 -m fl_vision.training.validate
           PYTHONPATH=fl_vision_engine python3 -m unittest discover -s fl_vision_engine/tests -v
 
       - name: Set up Gradle
@@ -40,14 +41,18 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Restore Debug Keystore from Base64
+      - name: Accept Android SDK Licenses & Restore Debug Keystore
         run: |
+          mkdir -p ~/.android
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
           fi
 
       - name: Run Android Unit, Robolectric & Compose Tests + Build Debug APK
-        run: gradle :app:testDebugUnitTest :app:assembleDebug
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
 
       - name: Refresh Delivery Bundle
         run: |

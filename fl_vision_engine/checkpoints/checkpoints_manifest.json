@@ -7,7 +7,7 @@
     "license_spdx": "Apache-2.0",
     "is_trained": true,
     "training_steps": 672,
-    "checkpoint_path": "/app/applet/fl_vision_engine/checkpoints/fl_micronet_v1.0.0.flckpt.json",
+    "checkpoint_path": "fl_vision_engine/checkpoints/fl_micronet_v1.0.0.flckpt.json",
     "sha256": "bca1350df960e7f568a024bb962c20dd35a8785226b14e351f8bccb6bcf9fd04",
     "quantization": "fp32"
   }

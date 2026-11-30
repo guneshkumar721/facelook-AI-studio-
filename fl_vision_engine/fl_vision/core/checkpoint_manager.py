@@ -45,7 +45,15 @@ class CheckpointManager:
             return []
         with open(self.manifest_path, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
-        return [ModelCheckpointRecord(**item) for item in raw]
+        records: List[ModelCheckpointRecord] = []
+        for item in raw:
+            rec = ModelCheckpointRecord(**item)
+            if rec.checkpoint_path and not os.path.exists(rec.checkpoint_path):
+                candidate = os.path.join(self.registry_dir, os.path.basename(rec.checkpoint_path))
+                if os.path.exists(candidate):
+                    rec.checkpoint_path = os.path.abspath(candidate)
+            records.append(rec)
+        return records
 
     def register_checkpoint(self, record: ModelCheckpointRecord) -> None:
         records = [r for r in self.load_registry() if not (r.model_id == record.model_id and r.version == record.version)]

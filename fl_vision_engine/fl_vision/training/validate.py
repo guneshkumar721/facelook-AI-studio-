@@ -23,9 +23,14 @@ def validate_micro_checkpoint(manifest_path: str, checkpoint_dir: str, checkpoin
     with open(manifest_path, "r", encoding="utf-8") as fh:
         entries = [json.loads(line) for line in fh if line.strip()]
     val_entry = entries[-1]
+    val_video = val_entry["video_path"]
+    if not os.path.exists(val_video):
+        candidate_video = os.path.join(os.path.dirname(os.path.abspath(manifest_path)), os.path.basename(val_video))
+        if os.path.exists(candidate_video):
+            val_video = candidate_video
     val_pairs = _extract_feature_targets(
         restored,
-        val_entry["video_path"],
+        val_video,
         val_entry["caption"],
         restored.cfg.frame_width,
         restored.cfg.frame_height,
