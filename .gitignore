@@ -16,3 +16,9 @@
 local.properties
 .env
 debug.keystore
+.build-outputs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+

@@ -55,7 +55,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk delivery/facelook-vision-debug.apk
           zip -r delivery/facelook-vision-source.zip \
             app fl_vision_engine gradle docs .github build.gradle.kts settings.gradle.kts \
-            gradle.properties metadata.json .gitignore .env.example \
+            gradle.properties metadata.json README.md debug.keystore.base64 .gitignore .env.example \
             -x "*/build/*" "*/.gradle/*" "*/__pycache__/*"
           (cd delivery && sha256sum facelook-vision-debug.apk facelook-vision-source.zip sample-text-to-video.mp4 sample-image-to-video.mp4 > SHA256SUMS.txt)
 
