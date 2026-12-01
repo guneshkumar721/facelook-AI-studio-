@@ -44,17 +44,24 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.example.data.model.ProjectMode
 import com.example.ui.screens.CreateStudioScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EngineLabScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.TimelineWorkspaceScreen
+import com.example.ui.screens.VideoPlayerScreen
 import com.example.ui.theme.FaceLookVisionTheme
+
+const val ROUTE_VIDEO_PLAYER = "video_player/{projectId}"
+
+fun videoPlayerRoute(projectId: String): String = "video_player/$projectId"
 
 enum class StudioDestination(
     val route: String,
@@ -89,11 +96,19 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
 
     var draftMode by rememberSaveable { mutableStateOf(ProjectMode.TEXT_TO_VIDEO) }
     var draftMinutes by rememberSaveable { mutableIntStateOf(1) }
+    var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
 
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: StudioDestination.DASHBOARD.route
+    val isOnVideoPlayer = currentRoute == ROUTE_VIDEO_PLAYER
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(currentRoute) {
+        if (!isOnVideoPlayer && isPlayerFullscreen) {
+            isPlayerFullscreen = false
+        }
+    }
 
     LaunchedEffect(statusBanner) {
         statusBanner?.let { msg ->
@@ -102,7 +117,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
         }
     }
 
-    fun navigateTo(dest: StudioDestination) {
+    fun navigateToTopTab(dest: StudioDestination) {
         navController.navigate(dest.route) {
             popUpTo(StudioDestination.DASHBOARD.route) { saveState = true }
             launchSingleTop = true
@@ -110,34 +125,51 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
         }
     }
 
+    fun openProjectTimeline(projectId: String) {
+        viewModel.selectProject(projectId)
+        navController.navigate(StudioDestination.TIMELINE.route) {
+            launchSingleTop = true
+        }
+    }
+
+    fun openVideoPlayer(projectId: String) {
+        viewModel.selectProject(projectId)
+        navController.navigate(videoPlayerRoute(projectId)) {
+            launchSingleTop = true
+        }
+    }
+
     FaceLookVisionTheme(darkTheme = settings.darkTheme) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useRail = maxWidth >= 700.dp
+            val hideChrome = isOnVideoPlayer || isPlayerFullscreen
 
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 topBar = {
-                    TopAppBar(
-                        title = {
-                            Text(
-                                text = "FaceLook VISION AI",
-                                style = MaterialTheme.typography.titleLarge
+                    if (!hideChrome) {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = "FaceLook VISION AI",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background
                             )
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background
                         )
-                    )
+                    }
                 },
                 bottomBar = {
-                    if (!useRail) {
+                    if (!useRail && !hideChrome) {
                         NavigationBar {
                             StudioDestination.entries.forEach { dest ->
                                 val selected = currentRoute == dest.route
                                 NavigationBarItem(
                                     selected = selected,
-                                    onClick = { navigateTo(dest) },
+                                    onClick = { navigateToTopTab(dest) },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
@@ -155,15 +187,15 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .then(if (isPlayerFullscreen) Modifier else Modifier.padding(innerPadding))
                 ) {
-                    if (useRail) {
+                    if (useRail && !hideChrome) {
                         NavigationRail {
                             StudioDestination.entries.forEach { dest ->
                                 val selected = currentRoute == dest.route
                                 NavigationRailItem(
                                     selected = selected,
-                                    onClick = { navigateTo(dest) },
+                                    onClick = { navigateToTopTab(dest) },
                                     icon = {
                                         Icon(
                                             imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
@@ -190,13 +222,11 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onLaunchCreate = { mode, mins ->
                                     draftMode = mode
                                     draftMinutes = mins
-                                    navigateTo(StudioDestination.CREATE)
+                                    navigateToTopTab(StudioDestination.CREATE)
                                 },
-                                onOpenProject = { pid ->
-                                    viewModel.selectProject(pid)
-                                    navigateTo(StudioDestination.TIMELINE)
-                                },
-                                onOpenEngineLab = { navigateTo(StudioDestination.ENGINE) }
+                                onOpenProject = ::openProjectTimeline,
+                                onOpenVideoPlayer = ::openVideoPlayer,
+                                onOpenEngineLab = { navigateToTopTab(StudioDestination.ENGINE) }
                             )
                         }
                         composable(StudioDestination.CREATE.route) {
@@ -223,7 +253,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                         fps = fps,
                                         colorGrade = grade,
                                         ambientSound = ambient,
-                                        onCreated = { navigateTo(StudioDestination.TIMELINE) }
+                                        onCreated = { navigateToTopTab(StudioDestination.TIMELINE) }
                                     )
                                 },
                                 onCreateStoryboard = { title, prompt, mode, mins, scDur, res, ar, style, lang, mood, img, cam, fps, grade, ambient ->
@@ -243,7 +273,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                         fps = fps,
                                         colorGrade = grade,
                                         ambientSound = ambient,
-                                        onCreated = { navigateTo(StudioDestination.TIMELINE) }
+                                        onCreated = { navigateToTopTab(StudioDestination.TIMELINE) }
                                     )
                                 }
                             )
@@ -266,7 +296,8 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onGenerateVoiceAndSubtitles = { viewModel.generateVoiceAndSubtitles(it) },
                                 onRenderFinalMp4 = { viewModel.renderFinalMp4(it) },
                                 onRunLearnedWorker = { pid, retry -> viewModel.runLearnedWorkerPipeline(pid, retry) },
-                                onGoCreate = { navigateTo(StudioDestination.CREATE) }
+                                onGoCreate = { navigateToTopTab(StudioDestination.CREATE) },
+                                onOpenVideoPlayer = ::openVideoPlayer
                             )
                         }
                         composable(StudioDestination.ENGINE.route) {
@@ -289,12 +320,35 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 projects = projects,
                                 usedStorageBytes = usedStorageBytes,
                                 hardwareCaps = hardwareCaps,
-                                onOpenProject = { pid ->
-                                    viewModel.selectProject(pid)
-                                    navigateTo(StudioDestination.TIMELINE)
-                                },
+                                onOpenVideoPlayer = ::openVideoPlayer,
+                                onOpenTimeline = ::openProjectTimeline,
+                                onRenameProject = { pid, newTitle -> viewModel.renameProject(pid, newTitle) },
+                                onExportProjectMp4 = { pid, destUri -> viewModel.exportProjectMp4(pid, destUri) },
                                 onDeleteProject = { viewModel.deleteProject(it) },
+                                onShowMessage = { viewModel.showMessage(it) },
                                 onCleanupTemp = { viewModel.cleanupTempFiles() }
+                            )
+                        }
+                        composable(
+                            route = ROUTE_VIDEO_PLAYER,
+                            arguments = listOf(navArgument("projectId") { type = NavType.StringType })
+                        ) { entry ->
+                            val projectId = entry.arguments?.getString("projectId").orEmpty()
+                            val playerProjectFlow = remember(projectId) { viewModel.observeProjectById(projectId) }
+                            val fallbackProject = remember(projects, projectId) {
+                                projects.firstOrNull { it.id == projectId }
+                            }
+                            val playerProject by playerProjectFlow.collectAsStateWithLifecycle(initialValue = fallbackProject)
+
+                            VideoPlayerScreen(
+                                project = playerProject,
+                                onBack = { navController.popBackStack() },
+                                onOpenTimeline = { pid -> openProjectTimeline(pid) },
+                                onRenameProject = { pid, title -> viewModel.renameProject(pid, title) },
+                                onExportProjectMp4 = { pid, destUri -> viewModel.exportProjectMp4(pid, destUri) },
+                                onDeleteProject = { pid -> viewModel.deleteProject(pid) },
+                                onShowMessage = { viewModel.showMessage(it) },
+                                onFullscreenChanged = { full -> isPlayerFullscreen = full }
                             )
                         }
                     }

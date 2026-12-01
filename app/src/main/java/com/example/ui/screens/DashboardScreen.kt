@@ -47,6 +47,7 @@ import com.example.R
 import com.example.data.local.ProjectEntity
 import com.example.data.model.HardwareCapabilities
 import com.example.data.model.ProjectMode
+import com.example.data.model.ProjectStatus
 import com.example.ui.components.EmptyStudioCard
 import com.example.ui.components.ProjectSummaryCard
 import com.example.ui.components.StudioBadge
@@ -63,6 +64,7 @@ fun DashboardScreen(
     workerConfigured: Boolean,
     onLaunchCreate: (ProjectMode, Int) -> Unit,
     onOpenProject: (String) -> Unit,
+    onOpenVideoPlayer: (String) -> Unit = onOpenProject,
     onOpenEngineLab: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -233,9 +235,12 @@ fun DashboardScreen(
             }
         } else {
             items(projects.take(6), key = { it.id }) { project ->
+                val hasMp4 = project.status == ProjectStatus.COMPLETED.id || !project.finalMp4Path.isNullOrBlank()
                 ProjectSummaryCard(
                     project = project,
-                    onClick = { onOpenProject(project.id) },
+                    onClick = {
+                        if (hasMp4) onOpenVideoPlayer(project.id) else onOpenProject(project.id)
+                    },
                     modifier = Modifier.widthIn(max = 720.dp)
                 )
             }

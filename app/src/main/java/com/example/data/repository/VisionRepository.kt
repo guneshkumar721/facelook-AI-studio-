@@ -29,6 +29,7 @@ import com.example.engine.FlRenderEngine
 import com.example.engine.FlSceneIntelligence
 import com.example.engine.FlVisionCore
 import com.example.engine.FlVoiceAndSubtitleEngine
+import com.example.engine.VideoMediaInspector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -771,6 +772,68 @@ class VisionRepository(
                 )
             )
         }
+    }
+
+    suspend fun renameProject(projectId: String, newTitle: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleaned = newTitle.trim()
+        if (cleaned.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Project title cannot be empty."))
+        }
+        val existing = db.projectDao().getProject(projectId)
+            ?: return@withContext Result.failure(IllegalStateException("Project not found."))
+        val safeTitle = cleaned.take(80)
+        db.projectDao().renameProject(existing.id, safeTitle, System.currentTimeMillis())
+        Result.success(safeTitle)
+    }
+
+    suspend fun exportMp4ToUri(projectId: String, destinationUri: android.net.Uri): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val project = db.projectDao().getProject(projectId)
+                ?: throw IllegalStateException("Project not found.")
+            val sourcePath = project.finalMp4Path
+                ?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("No generated MP4 is saved for this project.")
+            val meta = VideoMediaInspector.inspectVideoSource(
+                context = context,
+                pathOrUri = sourcePath,
+                fallbackDurationMs = project.targetMinutes * 60_000L,
+                fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
+            )
+            if (!meta.isPlayable) {
+                throw IllegalStateException(meta.errorMessage ?: "Source MP4 cannot be exported.")
+            }
+
+            var copiedBytes = 0L
+            val outStream = context.contentResolver.openOutputStream(destinationUri)
+                ?: throw IllegalStateException("Could not open export destination.")
+            outStream.use { dest ->
+                if (meta.isContentUri) {
+                    val inStream = context.contentResolver.openInputStream(android.net.Uri.parse(sourcePath))
+                        ?: throw IllegalStateException("Could not read source content URI.")
+                    inStream.use { src ->
+                        copiedBytes = src.copyTo(dest)
+                    }
+                } else {
+                    File(sourcePath).inputStream().use { src ->
+                        copiedBytes = src.copyTo(dest)
+                    }
+                }
+                dest.flush()
+            }
+            if (copiedBytes <= 0L) {
+                throw IllegalStateException("Exported file is empty (0 bytes).")
+            }
+            copiedBytes
+        }
+    }
+
+    fun inspectProjectVideo(project: ProjectEntity): com.example.engine.VideoMediaInspector.VideoFileMetadata {
+        return com.example.engine.VideoMediaInspector.inspectVideoSource(
+            context = context,
+            pathOrUri = project.finalMp4Path,
+            fallbackDurationMs = project.targetMinutes * 60_000L,
+            fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
+        )
     }
 
     suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {

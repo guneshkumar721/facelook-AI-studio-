@@ -30,12 +30,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,6 +50,9 @@ import com.example.R
 import com.example.data.local.ProjectEntity
 import com.example.data.model.ProjectMode
 import com.example.data.model.ProjectStatus
+import com.example.engine.VideoMediaInspector
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanPulse
@@ -109,10 +118,35 @@ fun ProjectSummaryCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val modeLabel = ProjectMode.fromId(project.mode).label
     val progress = if (project.totalScenes > 0) {
         project.completedScenes.toFloat() / project.totalScenes.toFloat()
     } else 0f
+
+    var videoMeta by androidx.compose.runtime.remember(project.id, project.finalMp4Path, project.updatedAt) {
+        androidx.compose.runtime.mutableStateOf<com.example.engine.VideoMediaInspector.VideoFileMetadata?>(null)
+    }
+    androidx.compose.runtime.LaunchedEffect(project.id, project.finalMp4Path, project.updatedAt) {
+        videoMeta = if (!project.finalMp4Path.isNullOrBlank()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.example.engine.VideoMediaInspector.inspectVideoSource(
+                    context = context,
+                    pathOrUri = project.finalMp4Path,
+                    fallbackDurationMs = project.targetMinutes * 60_000L,
+                    fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
+                )
+            }
+        } else null
+    }
+
+    val savedFile = project.finalMp4Path?.let { java.io.File(it) }?.takeIf { it.exists() && it.length() > 32L }
+    val isPlayableFile = videoMeta?.isPlayable ?: (savedFile != null)
+    val resolvedDurMs = (videoMeta?.durationMs ?: 0L).takeIf { it > 0L }
+        ?: (project.totalScenes.coerceAtLeast(1) * project.sceneDurationSec * 1000L)
+    val resolvedRes = videoMeta?.resolutionLabel?.takeIf { it != "Unknown" }
+        ?: project.finalEncodedResolution.ifBlank { project.resolutionLabel }
+    val resolvedSizeBytes = videoMeta?.sizeBytes ?: (savedFile?.length() ?: 0L)
 
     Card(
         modifier = modifier
@@ -123,38 +157,56 @@ fun ProjectSummaryCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
         shape = MaterialTheme.shapes.medium
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                StudioBadge(text = modeLabel, accentColor = IndigoLuminous)
-                StatusPill(statusId = project.status)
+                ProjectVideoThumbnail(
+                    project = project,
+                    durationMs = resolvedDurMs,
+                    resolutionLabel = resolvedRes,
+                    isFilePresent = isPlayableFile,
+                    modifier = Modifier
+                        .width(108.dp)
+                        .height(74.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StudioBadge(text = modeLabel, accentColor = IndigoLuminous)
+                        StatusPill(statusId = project.status)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = project.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = project.prompt,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = project.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = project.prompt,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = Icons.Default.Schedule,
                         contentDescription = null,
@@ -162,10 +214,15 @@ fun ProjectSummaryCard(
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(4.dp))
+                    val sizeLabel = if (resolvedSizeBytes > 0L) {
+                        " • ${com.example.engine.VideoMediaInspector.formatFileSize(resolvedSizeBytes)}"
+                    } else ""
                     Text(
-                        text = "${project.targetMinutes}m • ${project.totalScenes} scenes • ${project.aspectRatioLabel}",
+                        text = "${com.example.engine.VideoMediaInspector.formatPlaybackTime(resolvedDurMs)} • $resolvedRes • ${project.totalScenes} scenes$sizeLabel",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Icon(
@@ -180,7 +237,7 @@ fun ProjectSummaryCard(
                 )
             }
             if (project.totalScenes > 0) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier
@@ -191,21 +248,32 @@ fun ProjectSummaryCard(
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
-            val savedMp4 = project.finalMp4Path?.let { java.io.File(it) }?.takeIf { it.exists() && it.length() > 32L }
-            if (savedMp4 != null) {
+            if (savedFile != null || (videoMeta?.isPlayable == true)) {
                 Spacer(Modifier.height(8.dp))
                 val engineLabel = if (project.nativeResolution.isNotBlank()) {
                     project.nativeResolution
                 } else {
                     "FL-Tiny Structural Synth (${project.resolutionLabel})"
                 }
+                val fileName = savedFile?.name ?: "export.mp4"
+                val kb = (resolvedSizeBytes / 1024L).coerceAtLeast(1L)
                 Text(
-                    text = "MP4 Saved: ${savedMp4.name} (${savedMp4.length() / 1024} KB) • $engineLabel",
+                    text = "MP4 Saved: $fileName ($kb KB) • $engineLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = EmeraldReady,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag("project_mp4_status_${project.id}")
+                )
+            } else if (!project.finalMp4Path.isNullOrBlank() && videoMeta?.errorMessage != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Media Issue: ${videoMeta?.errorMessage}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CoralError,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("project_error_summary_${project.id}")
                 )
             } else if (!project.errorMessage.isNullOrBlank()) {
                 Spacer(Modifier.height(8.dp))

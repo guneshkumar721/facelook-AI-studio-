@@ -20,6 +20,9 @@ interface ProjectDao {
     @Upsert
     suspend fun upsertProject(project: ProjectEntity)
 
+    @Query("UPDATE projects SET title = :newTitle, updatedAt = :updatedAt WHERE id = :projectId")
+    suspend fun renameProject(projectId: String, newTitle: String, updatedAt: Long)
+
     @Query("DELETE FROM projects WHERE id = :projectId")
     suspend fun deleteProject(projectId: String)
 }

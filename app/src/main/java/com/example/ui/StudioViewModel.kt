@@ -340,6 +340,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun observeProjectById(projectId: String) = repo.observeProject(projectId)
+
+    fun showMessage(message: String) {
+        _statusBanner.value = message
+    }
+
+    fun renameProject(projectId: String, newTitle: String) {
+        viewModelScope.launch {
+            repo.renameProject(projectId, newTitle)
+                .onSuccess { updatedTitle ->
+                    _statusBanner.value = "Renamed project to \"$updatedTitle\"."
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Unable to rename project."
+                }
+        }
+    }
+
+    fun exportProjectMp4(projectId: String, destinationUri: android.net.Uri) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.exportMp4ToUri(projectId, destinationUri)
+                .onSuccess { bytes ->
+                    _statusBanner.value = "Exported MP4 (${com.example.engine.VideoMediaInspector.formatFileSize(bytes)}) cleanly."
+                }
+                .onFailure { err ->
+                    Log.e(TAG, "exportProjectMp4 failed for $projectId", err)
+                    _statusBanner.value = "Export failed: ${err.message ?: err::class.java.simpleName}"
+                }
+            _isBusy.value = false
+        }
+    }
+
     fun deleteProject(projectId: String) {
         viewModelScope.launch {
             repo.deleteProject(projectId)

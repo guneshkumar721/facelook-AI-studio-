@@ -1,9 +1,6 @@
 package com.example.ui.screens
 
 import android.content.Intent
-import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -61,7 +58,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import com.example.data.local.GenerationJobEntity
 import com.example.data.local.ProjectEntity
@@ -101,6 +97,7 @@ fun TimelineWorkspaceScreen(
     onRenderFinalMp4: (String) -> Unit,
     onRunLearnedWorker: (String, Boolean) -> Unit,
     onGoCreate: () -> Unit,
+    onOpenVideoPlayer: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (project == null) {
@@ -447,38 +444,13 @@ fun TimelineWorkspaceScreen(
                                         style = MaterialTheme.typography.labelMedium,
                                         color = EmeraldReady
                                     )
-                                    // Real In-App Video Preview Player
-                                    var playInApp by remember(mp4File.absolutePath) { mutableStateOf(false) }
-                                    if (playInApp) {
-                                        AndroidView(
-                                            factory = { ctx ->
-                                                VideoView(ctx).apply {
-                                                    val controller = MediaController(ctx)
-                                                    controller.setAnchorView(this)
-                                                    setMediaController(controller)
-                                                    runCatching {
-                                                        setVideoURI(Uri.fromFile(mp4File))
-                                                        setOnPreparedListener { mp ->
-                                                            mp.isLooping = true
-                                                            start()
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(210.dp)
-                                                .testTag("in_app_video_player")
-                                        )
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = { playInApp = true },
-                                            modifier = Modifier.fillMaxWidth().testTag("in_app_preview_btn")
-                                        ) {
-                                            Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("Preview Video In App")
-                                        }
+                                    Button(
+                                        onClick = { onOpenVideoPlayer(project.id) },
+                                        modifier = Modifier.fillMaxWidth().testTag("in_app_preview_btn")
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Open in Cinema Video Player")
                                     }
 
                                     if (lastValidation != null) {
