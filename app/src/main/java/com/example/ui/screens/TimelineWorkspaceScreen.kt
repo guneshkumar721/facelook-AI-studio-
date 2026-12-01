@@ -534,6 +534,17 @@ fun TimelineWorkspaceScreen(
                                             accentColor = if (activeQc.passed) EmeraldReady else AmberWarn
                                         )
                                     }
+                                    val engineLabel = when (activeQc.engineKind) {
+                                        "neural_diffusers_gpu" -> "Neural Diffusion GPU Worker (Diffusers I2V)"
+                                        "neural_dit_gpu" -> "Neural FL-DiT 1.0 GPU Worker"
+                                        "neural_micronet_cpu" -> "Neural FL-MicroNet 1.0 CPU Prototype (32x32)"
+                                        else -> "Procedural Spatio-Temporal Motion (Non-Neural)"
+                                    }
+                                    Text(
+                                        text = "Engine: $engineLabel",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = CyanPulse
+                                    )
                                     Text(
                                         text = "Codec: ${activeQc.codec} • Output: ${activeQc.width}x${activeQc.height} @ ${activeQc.fps.toInt()} FPS • Frames: ${activeQc.frameCount} (${activeQc.durationSec}s)",
                                         style = MaterialTheme.typography.labelMedium,
@@ -549,7 +560,11 @@ fun TimelineWorkspaceScreen(
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     Text(
-                                        text = "Audio Present: ${activeQc.audioPresent} (Sync Δ ${activeQc.audioSyncDeltaMs} ms) • Subject Continuity: ${String.format("%.2f", activeQc.subjectIdentityScore)} • Discontinuities: ${activeQc.sceneDiscontinuityCount}",
+                                        text = "Non-Affine Motion: ${String.format("%.3f", activeQc.nonAffineMotionScore)} • Mean Frame Delta: ${String.format("%.4f", activeQc.meanFrameDelta)} • Identity Continuity: ${String.format("%.2f", activeQc.subjectIdentityScore)}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Text(
+                                        text = "Audio Present: ${activeQc.audioPresent} (Sync Δ ${activeQc.audioSyncDeltaMs} ms) • Discontinuities: ${activeQc.sceneDiscontinuityCount}",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     activeQc.findings.forEach { note ->

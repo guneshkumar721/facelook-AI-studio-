@@ -303,6 +303,12 @@ fun EngineLabScreen(
                                         text = "Online: ${workerHealth.capabilities.deviceName} (${workerHealth.capabilities.backend})",
                                         accentColor = EmeraldReady
                                     )
+                                    Text(
+                                        text = "Active I2V Backend: ${workerHealth.activeI2vEngine} • Neural GPU I2V: ${if (workerHealth.neuralI2vReady) "READY" else "Unavailable (CPU Prototype Only)"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (workerHealth.neuralI2vReady) EmeraldReady else AmberWarn,
+                                        modifier = Modifier.testTag("worker_i2v_status")
+                                    )
                                 }
                             }
                         }

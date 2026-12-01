@@ -58,19 +58,28 @@ class FlRenderEngine(private val context: Context) {
         referenceImageUri: String?,
         outputClipFile: File,
         fps: Int = 24,
-        colorGradeId: String = "teal_orange"
+        colorGradeId: String = "teal_orange",
+        prevSceneTailBitmap: Bitmap? = null,
+        onTailFrameReady: ((Bitmap) -> Unit)? = null,
+        onVerificationSamplesReady: ((List<Bitmap>) -> Unit)? = null
     ): File = withContext(Dispatchers.Default) {
         outputClipFile.parentFile?.mkdirs()
         if (outputClipFile.exists()) outputClipFile.delete()
 
         val safeFps = fps.coerceIn(12, 60)
         val colorGrade = ColorGradePreset.fromId(colorGradeId)
-        val refBitmap = referenceImageUri?.let { loadScaledBitmap(it, width, height) }
+        val refBitmap = referenceImageUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+            loadScaledBitmap(uriStr, width, height)
+                ?: throw IllegalStateException("Failed to load reference image for Image-to-Video synthesis: $uriStr")
+        }
+        val analyzedScene = refBitmap?.let { FlImageMotionEngine.analyzeReference(it, scene.visualPrompt) }
+        val collectedSamples = mutableListOf<Bitmap>()
+        var latestTailBitmap: Bitmap? = null
         val errors = mutableListOf<String>()
 
         Log.i(
             TAG,
-            "FL-Tiny structural synth starting scene ${scene.sceneIndex + 1} (${scene.id}) " +
+            "FL-Tiny ${if (analyzedScene != null) "I2V Spatio-Temporal" else "structural"} synth starting scene ${scene.sceneIndex + 1} (${scene.id}) " +
                 "target=${width}x${height}@${safeFps}fps dur=${scene.durationSec}s"
         )
 
@@ -83,11 +92,22 @@ class FlRenderEngine(private val context: Context) {
                 visualStyle = visualStyle,
                 colorGrade = colorGrade,
                 referenceBitmap = refBitmap,
+                analyzedScene = analyzedScene,
+                prevTailBitmap = prevSceneTailBitmap,
+                collectedSamples = collectedSamples,
+                onTailCaptured = { tail ->
+                    latestTailBitmap?.recycle()
+                    latestTailBitmap = tail
+                },
                 outFile = outputClipFile,
                 errors = errors
             )
 
             if (!encodedWithCodec) {
+                collectedSamples.forEach { it.recycle() }
+                collectedSamples.clear()
+                latestTailBitmap?.recycle()
+                latestTailBitmap = null
                 Log.w(
                     TAG,
                     "MediaCodec AVC unavailable/failed for scene ${scene.id} (${errors.joinToString("; ")}); " +
@@ -101,10 +121,21 @@ class FlRenderEngine(private val context: Context) {
                     visualStyle = visualStyle,
                     colorGrade = colorGrade,
                     referenceBitmap = refBitmap,
+                    analyzedScene = analyzedScene,
+                    prevTailBitmap = prevSceneTailBitmap,
+                    collectedSamples = collectedSamples,
+                    onTailCaptured = { tail ->
+                        latestTailBitmap?.recycle()
+                        latestTailBitmap = tail
+                    },
                     outFile = outputClipFile
                 )
             }
         } catch (t: Throwable) {
+            collectedSamples.forEach { it.recycle() }
+            collectedSamples.clear()
+            latestTailBitmap?.recycle()
+            latestTailBitmap = null
             val detail = "${t::class.java.simpleName}: ${t.message ?: "unknown error"}"
             errors.add("Structural fallback: $detail")
             Log.e(TAG, "Scene ${scene.id} synthesis failed completely: ${errors.joinToString(" | ")}", t)
@@ -117,9 +148,24 @@ class FlRenderEngine(private val context: Context) {
         }
 
         if (!outputClipFile.exists() || outputClipFile.length() < 32L || !hasIsoBmffAtoms(outputClipFile)) {
+            collectedSamples.forEach { it.recycle() }
+            latestTailBitmap?.recycle()
             val msg = "Scene ${scene.sceneIndex + 1} produced invalid MP4 (${outputClipFile.length()} bytes). Attempts: ${errors.joinToString(" | ")}"
             Log.e(TAG, msg)
             throw IllegalStateException(msg)
+        }
+
+        latestTailBitmap?.let { tail ->
+            if (onTailFrameReady != null) {
+                onTailFrameReady(tail)
+            } else {
+                tail.recycle()
+            }
+        }
+        if (onVerificationSamplesReady != null) {
+            onVerificationSamplesReady(collectedSamples.toList())
+        } else {
+            collectedSamples.forEach { it.recycle() }
         }
 
         Log.i(TAG, "Scene ${scene.sceneIndex + 1} (${scene.id}) synthesized -> ${outputClipFile.name} (${outputClipFile.length()} bytes)")
@@ -343,6 +389,10 @@ class FlRenderEngine(private val context: Context) {
         visualStyle: String,
         colorGrade: ColorGradePreset,
         referenceBitmap: Bitmap?,
+        analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
+        prevTailBitmap: Bitmap?,
+        collectedSamples: MutableList<Bitmap>,
+        onTailCaptured: (Bitmap) -> Unit,
         outFile: File,
         errors: MutableList<String>
     ): Boolean {
@@ -367,6 +417,10 @@ class FlRenderEngine(private val context: Context) {
                         visualStyle = visualStyle,
                         colorGrade = colorGrade,
                         referenceBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevTailBitmap,
+                        collectedSamples = collectedSamples,
+                        onTailCaptured = onTailCaptured,
                         outFile = outFile
                     )
                     if (outFile.exists() && outFile.length() > 32L && hasIsoBmffAtoms(outFile)) {
@@ -397,6 +451,10 @@ class FlRenderEngine(private val context: Context) {
                         visualStyle = visualStyle,
                         colorGrade = colorGrade,
                         referenceBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevTailBitmap,
+                        collectedSamples = collectedSamples,
+                        onTailCaptured = onTailCaptured,
                         outFile = outFile
                     )
                     if (outFile.exists() && outFile.length() > 32L && hasIsoBmffAtoms(outFile)) {
@@ -423,6 +481,10 @@ class FlRenderEngine(private val context: Context) {
         visualStyle: String,
         colorGrade: ColorGradePreset,
         referenceBitmap: Bitmap?,
+        analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
+        prevTailBitmap: Bitmap?,
+        collectedSamples: MutableList<Bitmap>,
+        onTailCaptured: (Bitmap) -> Unit,
         outFile: File
     ) {
         val (fbW, fbH) = when {
@@ -433,27 +495,67 @@ class FlRenderEngine(private val context: Context) {
         val frameCount = (scene.durationSec.coerceIn(2, 20) * 4).coerceIn(12, 48)
         val palette = styleColors(visualStyle, scene.continuityAnchor)
         val motion = CameraMotionPreset.fromId(scene.cameraMotion)
+        val mirrorBmp = Bitmap.createBitmap(fbW, fbH, Bitmap.Config.ARGB_8888)
+        val mirrorCanvas = Canvas(mirrorBmp)
+        val workBuffer = analyzedScene?.let { Bitmap.createBitmap(it.workWidth, it.workHeight, Bitmap.Config.ARGB_8888) }
+        val scratch = analyzedScene?.let { IntArray(it.workWidth * it.workHeight) }
+        val sampleStep = maxOf(1, frameCount / 6)
 
-        StructuralMp4Codec.writeMp4FromFrameDrawer(
-            outFile = outFile,
-            width = fbW,
-            height = fbH,
-            durationSec = scene.durationSec.coerceIn(2, 20),
-            frameCount = frameCount
-        ) { frameIdx, totalFrames, canvas ->
-            val progress = FlCinemaEngine.warpSlowMotionPhase(frameIdx, totalFrames, motion)
-            drawSyntheticFrame(
-                canvas = canvas,
-                w = fbW.toFloat(),
-                h = fbH.toFloat(),
-                progress = progress,
-                fps = fps,
-                scene = scene,
-                palette = palette,
-                motion = motion,
-                colorGrade = colorGrade,
-                refBitmap = referenceBitmap
-            )
+        try {
+            StructuralMp4Codec.writeMp4FromFrameDrawer(
+                outFile = outFile,
+                width = fbW,
+                height = fbH,
+                durationSec = scene.durationSec.coerceIn(2, 20),
+                frameCount = frameCount
+            ) { frameIdx, totalFrames, canvas ->
+                val progress = FlCinemaEngine.warpSlowMotionPhase(frameIdx, totalFrames, motion)
+                drawSyntheticFrame(
+                    canvas = canvas,
+                    w = fbW.toFloat(),
+                    h = fbH.toFloat(),
+                    progress = progress,
+                    fps = fps,
+                    scene = scene,
+                    palette = palette,
+                    motion = motion,
+                    colorGrade = colorGrade,
+                    refBitmap = referenceBitmap,
+                    analyzedScene = analyzedScene,
+                    prevTailBitmap = prevTailBitmap,
+                    workBuffer = workBuffer,
+                    pixelScratch = scratch
+                )
+                val shouldSample = (frameIdx % sampleStep == 0 && collectedSamples.size < 6) || frameIdx == totalFrames - 1
+                if (shouldSample) {
+                    drawSyntheticFrame(
+                        canvas = mirrorCanvas,
+                        w = fbW.toFloat(),
+                        h = fbH.toFloat(),
+                        progress = progress,
+                        fps = fps,
+                        scene = scene,
+                        palette = palette,
+                        motion = motion,
+                        colorGrade = colorGrade,
+                        refBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevTailBitmap,
+                        workBuffer = workBuffer,
+                        pixelScratch = scratch,
+                        targetBitmap = mirrorBmp
+                    )
+                    if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
+                        collectedSamples.add(I2vMotionValidator.downscaleSample(mirrorBmp))
+                    }
+                    if (frameIdx == totalFrames - 1) {
+                        onTailCaptured(cloneBitmapPixels(mirrorBmp))
+                    }
+                }
+            }
+        } finally {
+            mirrorBmp.recycle()
+            workBuffer?.recycle()
         }
     }
 
@@ -531,6 +633,10 @@ class FlRenderEngine(private val context: Context) {
         visualStyle: String,
         colorGrade: ColorGradePreset,
         referenceBitmap: Bitmap?,
+        analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
+        prevTailBitmap: Bitmap?,
+        collectedSamples: MutableList<Bitmap>,
+        onTailCaptured: (Bitmap) -> Unit,
         outFile: File
     ) {
         val totalFrames = (scene.durationSec.coerceIn(2, 20) * fps).coerceAtLeast(12)
@@ -551,6 +657,11 @@ class FlRenderEngine(private val context: Context) {
         val bufferInfo = MediaCodec.BufferInfo()
         val palette = styleColors(visualStyle, scene.continuityAnchor)
         val motion = CameraMotionPreset.fromId(scene.cameraMotion)
+        val workBuffer = analyzedScene?.let { Bitmap.createBitmap(it.workWidth, it.workHeight, Bitmap.Config.ARGB_8888) }
+        val scratch = analyzedScene?.let { IntArray(it.workWidth * it.workHeight) }
+        val sampleBmp = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888)
+        val sampleCanvas = Canvas(sampleBmp)
+        val sampleStep = maxOf(1, totalFrames / 6)
 
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -572,10 +683,41 @@ class FlRenderEngine(private val context: Context) {
                         palette = palette,
                         motion = motion,
                         colorGrade = colorGrade,
-                        refBitmap = referenceBitmap
+                        refBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevTailBitmap,
+                        workBuffer = workBuffer,
+                        pixelScratch = scratch
                     )
                 } finally {
                     inputSurface.unlockCanvasAndPost(canvas)
+                }
+
+                val shouldSample = (frameIdx % sampleStep == 0 && collectedSamples.size < 6) || frameIdx == totalFrames - 1
+                if (shouldSample) {
+                    drawSyntheticFrame(
+                        canvas = sampleCanvas,
+                        w = sampleBmp.width.toFloat(),
+                        h = sampleBmp.height.toFloat(),
+                        progress = progress,
+                        fps = fps,
+                        scene = scene,
+                        palette = palette,
+                        motion = motion,
+                        colorGrade = colorGrade,
+                        refBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevTailBitmap,
+                        workBuffer = workBuffer,
+                        pixelScratch = scratch,
+                        targetBitmap = sampleBmp
+                    )
+                    if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
+                        collectedSamples.add(I2vMotionValidator.downscaleSample(sampleBmp))
+                    }
+                    if (frameIdx == totalFrames - 1) {
+                        onTailCaptured(cloneBitmapPixels(sampleBmp))
+                    }
                 }
 
                 drainEncoder(
@@ -610,6 +752,8 @@ class FlRenderEngine(private val context: Context) {
                 muxerStarted = { muxerStarted }
             )
         } finally {
+            sampleBmp.recycle()
+            workBuffer?.recycle()
             try {
                 codec.stop()
             } catch (_: Throwable) {
@@ -647,6 +791,10 @@ class FlRenderEngine(private val context: Context) {
         visualStyle: String,
         colorGrade: ColorGradePreset,
         referenceBitmap: Bitmap?,
+        analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
+        prevTailBitmap: Bitmap?,
+        collectedSamples: MutableList<Bitmap>,
+        onTailCaptured: (Bitmap) -> Unit,
         outFile: File
     ) {
         val totalFrames = (scene.durationSec.coerceIn(2, 20) * fps).coerceAtLeast(12)
@@ -670,6 +818,9 @@ class FlRenderEngine(private val context: Context) {
 
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
+        val workBuffer = analyzedScene?.let { Bitmap.createBitmap(it.workWidth, it.workHeight, Bitmap.Config.ARGB_8888) }
+        val scratch = analyzedScene?.let { IntArray(it.workWidth * it.workHeight) }
+        val sampleStep = maxOf(1, totalFrames / 6)
         val pixels = IntArray(width * height)
         val yuvBuffer = ByteArray(width * height * 3 / 2)
         val semiPlanar = yuvColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
@@ -691,8 +842,19 @@ class FlRenderEngine(private val context: Context) {
                     palette = palette,
                     motion = motion,
                     colorGrade = colorGrade,
-                    refBitmap = referenceBitmap
+                    refBitmap = referenceBitmap,
+                    analyzedScene = analyzedScene,
+                    prevTailBitmap = prevTailBitmap,
+                    workBuffer = workBuffer,
+                    pixelScratch = scratch,
+                    targetBitmap = bitmap
                 )
+                if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
+                    collectedSamples.add(I2vMotionValidator.downscaleSample(bitmap))
+                }
+                if (frameIdx == totalFrames - 1) {
+                    onTailCaptured(cloneBitmapScaled(bitmap, 160, 90))
+                }
                 bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
                 argbToYuv420(pixels, width, height, yuvBuffer, semiPlanar)
 
@@ -748,6 +910,7 @@ class FlRenderEngine(private val context: Context) {
             )
         } finally {
             bitmap.recycle()
+            workBuffer?.recycle()
             try {
                 codec.stop()
             } catch (_: Throwable) {
@@ -864,7 +1027,12 @@ class FlRenderEngine(private val context: Context) {
         palette: IntArray,
         motion: CameraMotionPreset,
         colorGrade: ColorGradePreset,
-        refBitmap: Bitmap?
+        refBitmap: Bitmap?,
+        analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene? = null,
+        prevTailBitmap: Bitmap? = null,
+        workBuffer: Bitmap? = null,
+        pixelScratch: IntArray? = null,
+        targetBitmap: Bitmap? = null
     ) {
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
@@ -875,37 +1043,42 @@ class FlRenderEngine(private val context: Context) {
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
         val gradeFilter = colorGradeFilter(colorGrade)
-        if (refBitmap != null) {
-            val matrix = Matrix()
-            val baseScale = maxOf(w / refBitmap.width.toFloat(), h / refBitmap.height.toFloat())
-            val zoom = when (motion) {
-                CameraMotionPreset.WIDE_ANGLE -> 1.02f
-                CameraMotionPreset.CLOSE_UP -> 1.24f + 0.08f * progress
-                CameraMotionPreset.MEDIUM_SHOT -> 1.12f + 0.03f * progress
-                CameraMotionPreset.AERIAL_SHOT -> 1.05f + 0.12f * (1f - progress)
-                CameraMotionPreset.TRACKING_SHOT -> 1.10f
-                CameraMotionPreset.DOLLY_MOVEMENT -> 1.04f + 0.20f * progress
-                CameraMotionPreset.PAN_AND_TILT -> 1.12f
-                CameraMotionPreset.SLOW_MOTION -> 1.08f + 0.06f * progress
-                CameraMotionPreset.CINEMATIC_ZOOM -> 1.00f + 0.28f * progress
-                CameraMotionPreset.DEPTH_OF_FIELD -> 1.16f + 0.05f * progress
-            }
-            val panX = when (motion) {
-                CameraMotionPreset.TRACKING_SHOT -> (progress - 0.5f) * w * 0.16f
-                CameraMotionPreset.PAN_AND_TILT -> (progress - 0.5f) * w * 0.12f
-                CameraMotionPreset.AERIAL_SHOT -> sin(progress * Math.PI).toFloat() * w * 0.08f
-                else -> sin(progress * Math.PI * 2).toFloat() * w * 0.015f
-            }
-            val panY = when (motion) {
-                CameraMotionPreset.PAN_AND_TILT -> (0.5f - progress) * h * 0.10f
-                CameraMotionPreset.AERIAL_SHOT -> (progress - 0.5f) * h * 0.10f
-                else -> 0f
-            }
-            matrix.postTranslate(-refBitmap.width / 2f, -refBitmap.height / 2f)
-            matrix.postScale(baseScale * zoom, baseScale * zoom)
-            matrix.postTranslate(w / 2f + panX, h / 2f + panY)
-            val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { colorFilter = gradeFilter }
-            canvas.drawBitmap(refBitmap, matrix, bmpPaint)
+        if (analyzedScene != null) {
+            // Genuine multi-layer spatio-temporal procedural animation (never Ken Burns zoom/pan-only)
+            FlImageMotionEngine.renderAnimatedFrame(
+                canvas = canvas,
+                outWidth = w,
+                outHeight = h,
+                analyzed = analyzedScene,
+                sceneProgress = progress,
+                globalSceneIndex = scene.sceneIndex,
+                motionPreset = motion,
+                colorGrade = colorGrade,
+                colorFilter = gradeFilter,
+                transitionIn = scene.transitionIn,
+                prevTailBitmap = prevTailBitmap,
+                frameBufferBitmap = workBuffer,
+                pixelScratch = pixelScratch,
+                targetBitmap = targetBitmap
+            )
+        } else if (refBitmap != null) {
+            val analyzed = FlImageMotionEngine.analyzeReference(refBitmap, scene.visualPrompt)
+            FlImageMotionEngine.renderAnimatedFrame(
+                canvas = canvas,
+                outWidth = w,
+                outHeight = h,
+                analyzed = analyzed,
+                sceneProgress = progress,
+                globalSceneIndex = scene.sceneIndex,
+                motionPreset = motion,
+                colorGrade = colorGrade,
+                colorFilter = gradeFilter,
+                transitionIn = scene.transitionIn,
+                prevTailBitmap = prevTailBitmap,
+                frameBufferBitmap = workBuffer,
+                pixelScratch = pixelScratch,
+                targetBitmap = targetBitmap
+            )
         } else {
             val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { colorFilter = gradeFilter }
             for (i in 0 until 5) {
@@ -919,7 +1092,7 @@ class FlRenderEngine(private val context: Context) {
             }
         }
 
-        val vignetteStrength = if (motion == CameraMotionPreset.DEPTH_OF_FIELD) 130 else 80
+        val vignetteStrength = if (motion == CameraMotionPreset.DEPTH_OF_FIELD) 125 else 72
         val vigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 w / 2f, h / 2f, maxOf(w, h) * 0.65f,
@@ -930,29 +1103,33 @@ class FlRenderEngine(private val context: Context) {
         }
         canvas.drawRect(0f, 0f, w, h, vigPaint)
 
-        val barH = maxOf(22f, h * 0.15f)
+        val barH = maxOf(22f, h * 0.14f)
         val scrimPaint = Paint().apply {
-            color = Color.argb(135, 7, 10, 20)
+            color = Color.argb(130, 7, 10, 20)
         }
         canvas.drawRoundRect(RectF(w * 0.02f, h - barH - 4f, w * 0.98f, h - 4f), 8f, 8f, scrimPaint)
 
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = (h * 0.042f).coerceIn(8f, 24f)
+            textSize = (h * 0.040f).coerceIn(8f, 24f)
             isFakeBoldText = true
         }
         val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(34, 211, 238)
-            textSize = (h * 0.030f).coerceIn(7f, 16f)
+            textSize = (h * 0.028f).coerceIn(7f, 16f)
         }
         canvas.drawText("${scene.title} • ${motion.label} • ${fps}fps", w * 0.04f, h - barH * 0.56f, titlePaint)
-        canvas.drawText("FL-Tiny Synth (${colorGrade.label}) | Anchor ${scene.continuityAnchor}", w * 0.04f, h - barH * 0.22f, subPaint)
+        val engineTag = if (analyzedScene != null || refBitmap != null) {
+            "FL-Tiny I2V Procedural (Non-Neural • ${colorGrade.label})"
+        } else {
+            "FL-Tiny Structural Synth (${colorGrade.label})"
+        }
+        canvas.drawText("$engineTag | Anchor ${scene.continuityAnchor}", w * 0.04f, h - barH * 0.22f, subPaint)
 
-        if (progress < 0.18f && (scene.transitionIn == "dip_to_black" || scene.transitionIn == "crossfade")) {
+        if (progress < 0.18f && scene.transitionIn == "dip_to_black") {
             val tFade = 1f - (progress / 0.18f)
-            val maxAlpha = if (scene.transitionIn == "dip_to_black") 220f else 120f
             val fadePaint = Paint().apply {
-                color = Color.argb((tFade * maxAlpha).toInt().coerceIn(0, 255), 4, 6, 14)
+                color = Color.argb((tFade * 220f).toInt().coerceIn(0, 255), 4, 6, 14)
             }
             canvas.drawRect(0f, 0f, w, h, fadePaint)
         }
@@ -993,17 +1170,57 @@ class FlRenderEngine(private val context: Context) {
         }
     }
 
-    private fun loadScaledBitmap(uriStr: String, reqW: Int, reqH: Int): Bitmap? {
+    fun loadScaledBitmap(uriStr: String, reqW: Int, reqH: Int): Bitmap? {
         return try {
-            val uri = Uri.parse(uriStr)
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val raw = BitmapFactory.decodeStream(stream) ?: return null
-                Bitmap.createScaledBitmap(raw, reqW, reqH, true).also {
-                    if (it !== raw) raw.recycle()
+            val raw: Bitmap? = when {
+                uriStr.startsWith("content://", ignoreCase = true) -> {
+                    context.contentResolver.openInputStream(Uri.parse(uriStr))?.use { stream ->
+                        BitmapFactory.decodeStream(stream)
+                    }
+                }
+                uriStr.startsWith("file://", ignoreCase = true) -> {
+                    val path = Uri.parse(uriStr).path
+                    if (!path.isNullOrBlank() && File(path).exists()) {
+                        BitmapFactory.decodeFile(path)
+                    } else {
+                        context.contentResolver.openInputStream(Uri.parse(uriStr))?.use { BitmapFactory.decodeStream(it) }
+                    }
+                }
+                else -> {
+                    val localFile = File(uriStr)
+                    if (localFile.exists() && localFile.isFile) {
+                        BitmapFactory.decodeFile(localFile.absolutePath)
+                    } else {
+                        context.contentResolver.openInputStream(Uri.parse(uriStr))?.use { BitmapFactory.decodeStream(it) }
+                    }
                 }
             }
-        } catch (_: Throwable) {
+            raw?.let { src ->
+                if (src.width == reqW && src.height == reqH) src
+                else cloneBitmapScaled(src, reqW, reqH).also { src.recycle() }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "loadScaledBitmap failed for $uriStr: ${t.message}")
             null
         }
+    }
+
+    private fun cloneBitmapPixels(src: Bitmap): Bitmap {
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val px = IntArray(src.width * src.height)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        out.setPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        return out
+    }
+
+    private fun cloneBitmapScaled(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
+        val out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val px = IntArray(src.width * src.height)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        val scaled = if (src.width == dstW && src.height == dstH) px else {
+            FlImageMotionEngine.scalePixelsBilinear(px, src.width, src.height, dstW, dstH)
+        }
+        out.setPixels(scaled, 0, dstW, 0, 0, dstW, dstH)
+        return out
     }
 }

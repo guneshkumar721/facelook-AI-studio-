@@ -239,6 +239,16 @@ fun CreateStudioScreen(
                                 )
                             }
                         }
+                        Text(
+                            text = if (workerHealth?.neuralI2vReady == true) {
+                                "GPU Neural I2V (${workerHealth.activeI2vEngine}): Preserves your reference image while generating real temporal diffusion motion frames."
+                            } else {
+                                "On-Device Procedural I2V (Non-Neural): Animates sky clouds, trees/foliage, water ripples, sunlight & cloth motion around the locked landmark — not simple zoom/pan. Connect a GPU Worker in Engine Lab for Neural Diffusion I2V."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("i2v_engine_honesty_note")
+                        )
                     } else {
                         OutlinedButton(
                             onClick = {

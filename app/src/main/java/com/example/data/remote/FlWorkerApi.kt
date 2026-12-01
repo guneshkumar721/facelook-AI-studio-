@@ -70,7 +70,17 @@ data class WorkerQualityControlDto(
     @Json(name = "subject_identity_score") val subjectIdentityScore: Float = 1f,
     val findings: List<String> = emptyList(),
     @Json(name = "upscaled_resolution") val upscaledResolution: String = "",
-    @Json(name = "final_encoded_resolution") val finalEncodedResolution: String = ""
+    @Json(name = "final_encoded_resolution") val finalEncodedResolution: String = "",
+    @Json(name = "engine_kind") val engineKind: String = "neural_micronet_cpu",
+    @Json(name = "non_affine_motion_score") val nonAffineMotionScore: Float = 0f,
+    @Json(name = "mean_frame_delta") val meanFrameDelta: Float = 0f
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerI2vBackendDto(
+    val id: String = "",
+    val ready: Boolean = false,
+    val reason: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -81,7 +91,10 @@ data class WorkerHealthResponse(
     @Json(name = "trained_models") val trainedModels: List<WorkerTrainedModelDto> = emptyList(),
     @Json(name = "learned_model_ready") val learnedModelReady: Boolean = false,
     @Json(name = "supported_resolutions") val supportedResolutions: List<WorkerResolutionDto> = emptyList(),
-    @Json(name = "supported_fps") val supportedFps: List<Int> = listOf(24, 25, 30, 60)
+    @Json(name = "supported_fps") val supportedFps: List<Int> = listOf(24, 25, 30, 60),
+    @Json(name = "active_i2v_engine") val activeI2vEngine: String = "fl-micronet-1.0-cpu",
+    @Json(name = "neural_i2v_ready") val neuralI2vReady: Boolean = false,
+    @Json(name = "i2v_backends") val i2vBackends: List<WorkerI2vBackendDto> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)

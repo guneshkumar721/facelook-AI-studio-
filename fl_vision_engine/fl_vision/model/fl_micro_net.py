@@ -305,21 +305,62 @@ class FLMicroNet:
 
         nx_vals = [(2.0 * x / max(1, width - 1)) - 1.0 for x in range(width)]
         sin_nx_vals = [math.sin(math.pi * nx) for nx in nx_vals]
-        shift_x = m[0] * nt * 0.25
-        shift_y = m[1] * nt * 0.25
         has_ref = ref_img is not None
+        two_pi = 2.0 * math.pi
+        pan_amp = m[0] * nt * 0.06
+        tilt_amp = m[1] * nt * 0.05
+        wind_amp = max(0.60, m[3])
 
         pixels: List[float] = [0.0] * (width * height * 3)
         p_idx = 0
         for y in range(height):
             ny = (2.0 * y / max(1, height - 1)) - 1.0
             cos_ny = math.cos(math.pi * ny)
-            sy = ny - shift_y
             for x in range(width):
                 nx = nx_vals[x]
                 sin_nx = sin_nx_vals[x]
+                layer_tint_r = 0.0
+                layer_tint_g = 0.0
+                layer_tint_b = 0.0
+                anchor_lock = 0.0
                 if has_ref:
-                    rr, rg, rb = sample_rgb_bilinear(ref_img, nx - shift_x, sy)
+                    base_r, base_g, base_b = sample_rgb_bilinear(ref_img, nx, ny)
+                    lum = 0.299 * base_r + 0.587 * base_g + 0.114 * base_b
+                    sat = max(base_r, base_g, base_b) - min(base_r, base_g, base_b)
+                    # Central bright/contrasting landmarks stay anchored while sky/foliage/water animate independently
+                    is_anchor = (abs(nx) < 0.34 and lum > 0.60 and sat < 0.25 and ny > -0.82)
+                    green_excess = base_g - max(base_r * 0.92, base_b * 0.95)
+                    if is_anchor:
+                        anchor_lock = 0.72
+                        sx = nx - pan_amp * 0.12
+                        sy = ny - tilt_amp * 0.12
+                    elif ny < -0.02 and base_b >= base_g * 0.82:
+                        # Upper sky cloud drift & sunlit atmospheric wisp evolution
+                        sx = nx - pan_amp - 0.18 * wind_amp * math.sin(two_pi * nt * 1.4 + ny * 3.2)
+                        sy = ny - tilt_amp - 0.04 * wind_amp * math.cos(two_pi * nt * 1.2 + nx * 2.5)
+                        wisp = 0.09 * math.sin(nx * 4.5 - two_pi * nt * 1.8 + math.cos(ny * 5.0))
+                        layer_tint_r, layer_tint_g, layer_tint_b = wisp, wisp, wisp * 0.85
+                    elif green_excess > 0.025 and ny > -0.25:
+                        # Foliage / tree canopy harmonic wind sway + leaf shimmer
+                        sway = math.sin(two_pi * nt * 2.1 + ny * 7.5 + nx * 4.5)
+                        sx = nx - pan_amp * 0.35 + 0.14 * wind_amp * sway
+                        sy = ny - tilt_amp * 0.35 + 0.05 * wind_amp * math.cos(two_pi * nt * 1.6 + nx * 3.5)
+                        shimmer = 0.08 * math.sin(nx * 14.0 + ny * 9.0 + two_pi * nt * 2.2)
+                        layer_tint_r, layer_tint_g, layer_tint_b = shimmer * 0.4, shimmer, shimmer * 0.3
+                    elif ny >= 0.22:
+                        # Foreground water ripples / capillary shimmer & glints
+                        rip = math.sin(ny * 18.0 - two_pi * nt * 2.8 + nx * 7.5)
+                        sx = nx - pan_amp * 0.45 + 0.13 * wind_amp * rip
+                        sy = ny - tilt_amp * 0.45 + 0.055 * wind_amp * math.cos(nx * 12.0 + two_pi * nt * 2.2)
+                        glint = 0.10 * max(0.0, math.sin(nx * 16.0 + ny * 22.0 - two_pi * nt * 3.0))
+                        layer_tint_r, layer_tint_g, layer_tint_b = glint * 0.85, glint * 0.95, glint
+                    else:
+                        # Localized cloth/ambient depth parallax
+                        sx = nx - pan_amp * 0.40 + 0.08 * wind_amp * math.sin(two_pi * nt * 2.2 + ny * 5.5)
+                        sy = ny - tilt_amp * 0.40
+                        cloth_s = 0.06 * math.sin(two_pi * nt * 2.4 + nx * 10.0)
+                        layer_tint_r = layer_tint_g = layer_tint_b = cloth_s
+                    rr, rg, rb = sample_rgb_bilinear(ref_img, sx, sy)
                 else:
                     rr = rg = rb = 0.0
 
@@ -341,14 +382,32 @@ class FLMicroNet:
                     s2c = -20.0 if s2 < -20.0 else (20.0 if s2 > 20.0 else s2)
                     a2[i] = a1[i] + s2 / (1.0 + exp(-s2c))
 
+                mlp_rgb = [0.0, 0.0, 0.0]
                 for k in range(3):
                     s3 = b3[k]
                     wk3 = w3[k]
                     for i in range(d_h):
                         s3 += wk3[i] * a2[i]
                     s3c = -20.0 if s3 < -20.0 else (20.0 if s3 > 20.0 else s3)
-                    pixels[p_idx] = 1.0 / (1.0 + exp(-s3c))
-                    p_idx += 1
+                    mlp_rgb[k] = 1.0 / (1.0 + exp(-s3c))
+
+                if has_ref:
+                    # Blend learned MLP temporal field with non-affinely warped reference layers
+                    # while keeping landmark/identity anchor strongly locked to reference pixels.
+                    w_ref = 0.62 + 0.25 * anchor_lock
+                    w_mlp = 1.0 - w_ref
+                    out_r = max(0.0, min(1.0, w_ref * rr + w_mlp * mlp_rgb[0] + layer_tint_r))
+                    out_g = max(0.0, min(1.0, w_ref * rg + w_mlp * mlp_rgb[1] + layer_tint_g))
+                    out_b = max(0.0, min(1.0, w_ref * rb + w_mlp * mlp_rgb[2] + layer_tint_b))
+                    pixels[p_idx] = out_r
+                    pixels[p_idx + 1] = out_g
+                    pixels[p_idx + 2] = out_b
+                    p_idx += 3
+                else:
+                    pixels[p_idx] = mlp_rgb[0]
+                    pixels[p_idx + 1] = mlp_rgb[1]
+                    pixels[p_idx + 2] = mlp_rgb[2]
+                    p_idx += 3
         return pixels
 
     def save_checkpoint(self, path: str, metadata: Optional[Dict] = None) -> str:

@@ -222,7 +222,10 @@ data class QualityControlReport(
     val subjectIdentityScore: Float,
     val findings: List<String>,
     val upscaledResolution: String = "",
-    val finalEncodedResolution: String = ""
+    val finalEncodedResolution: String = "",
+    val engineKind: String = "procedural_non_neural",
+    val nonAffineMotionScore: Float = 0f,
+    val meanFrameDelta: Float = 0f
 )
 
 data class ExportValidationResult(

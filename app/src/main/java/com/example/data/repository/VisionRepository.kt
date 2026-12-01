@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Log
 import com.example.data.local.FaceLookDatabase
 import com.example.data.local.GenerationJobEntity
@@ -206,89 +208,133 @@ class VisionRepository(
             )
         )
 
+        val qcSampleDir = File(projectDir, ".qc_samples").apply { mkdirs() }
+        var prevTailBitmap: Bitmap? = null
         var failureMsg: String? = null
-        for (i in scenes.indices) {
-            val sc = scenes[i]
-            if (onlySceneId != null && sc.id != onlySceneId) continue
-            if (onlySceneId == null && sc.status == SceneStatus.COMPLETED.id && !sc.clipPath.isNullOrBlank() && File(sc.clipPath).exists()) {
-                continue
-            }
-            if (shouldCancel()) {
-                val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
-                db.projectDao().upsertProject(
-                    project.copy(
-                        status = ProjectStatus.CANCELLED.id,
-                        completedScenes = doneCount,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                db.generationJobDao().upsertJob(
-                    GenerationJobEntity(
-                        id = jobId,
-                        projectId = projectId,
-                        jobType = "scene_synth",
-                        computeTarget = "FL-Tiny Structural Synth",
-                        status = "cancelled",
-                        progress = doneCount.toFloat() / scenes.size.toFloat(),
-                        logMessage = "Cancelled at $doneCount/${scenes.size} scenes",
-                        createdAt = startMs,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                return@withContext ProjectStatus.CANCELLED
-            }
-            if (shouldPause()) {
-                val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
-                db.projectDao().upsertProject(
-                    project.copy(
-                        status = ProjectStatus.PAUSED.id,
-                        completedScenes = doneCount,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                db.generationJobDao().upsertJob(
-                    GenerationJobEntity(
-                        id = jobId,
-                        projectId = projectId,
-                        jobType = "scene_synth",
-                        computeTarget = "FL-Tiny Structural Synth",
-                        status = "paused",
-                        progress = doneCount.toFloat() / scenes.size.toFloat(),
-                        logMessage = "Paused at $doneCount/${scenes.size} scenes",
-                        createdAt = startMs,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                return@withContext ProjectStatus.PAUSED
-            }
-
-            val runningScene = sc.copy(status = SceneStatus.RUNNING.id, lastError = null)
-            scenes[i] = runningScene
-            db.sceneDao().updateScene(runningScene)
-
-            val clipFile = File(projectDir, "${sc.id}.mp4")
-            try {
-                renderEngine.synthesizeSceneClip(
-                    scene = runningScene,
-                    width = width,
-                    height = height,
-                    visualStyle = project.visualStyle,
-                    referenceImageUri = project.referenceImageUri,
-                    outputClipFile = clipFile,
-                    fps = project.fps,
-                    colorGradeId = project.colorGrade
-                )
-                if (!clipFile.exists() || clipFile.length() < 32L) {
-                    throw IllegalStateException("Encoded clip missing or empty")
+        try {
+            for (i in scenes.indices) {
+                val sc = scenes[i]
+                if (onlySceneId != null && sc.id != onlySceneId) continue
+                if (onlySceneId == null && sc.status == SceneStatus.COMPLETED.id && !sc.clipPath.isNullOrBlank() && File(sc.clipPath).exists()) {
+                    val savedTail = File(qcSampleDir, "${sc.id}_tail.png")
+                    if (savedTail.exists()) {
+                        prevTailBitmap?.recycle()
+                        prevTailBitmap = BitmapFactory.decodeFile(savedTail.absolutePath)
+                    }
+                    continue
                 }
-                val doneScene = runningScene.copy(
-                    status = SceneStatus.COMPLETED.id,
-                    clipPath = clipFile.absolutePath,
-                    lastError = null
-                )
-                scenes[i] = doneScene
-                db.sceneDao().updateScene(doneScene)
-            } catch (t: Throwable) {
+                if (shouldCancel()) {
+                    val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
+                    db.projectDao().upsertProject(
+                        project.copy(
+                            status = ProjectStatus.CANCELLED.id,
+                            completedScenes = doneCount,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    db.generationJobDao().upsertJob(
+                        GenerationJobEntity(
+                            id = jobId,
+                            projectId = projectId,
+                            jobType = "scene_synth",
+                            computeTarget = "FL-Tiny Structural Synth",
+                            status = "cancelled",
+                            progress = doneCount.toFloat() / scenes.size.toFloat(),
+                            logMessage = "Cancelled at $doneCount/${scenes.size} scenes",
+                            createdAt = startMs,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    return@withContext ProjectStatus.CANCELLED
+                }
+                if (shouldPause()) {
+                    val doneCount = scenes.count { it.status == SceneStatus.COMPLETED.id }
+                    db.projectDao().upsertProject(
+                        project.copy(
+                            status = ProjectStatus.PAUSED.id,
+                            completedScenes = doneCount,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    db.generationJobDao().upsertJob(
+                        GenerationJobEntity(
+                            id = jobId,
+                            projectId = projectId,
+                            jobType = "scene_synth",
+                            computeTarget = "FL-Tiny Structural Synth",
+                            status = "paused",
+                            progress = doneCount.toFloat() / scenes.size.toFloat(),
+                            logMessage = "Paused at $doneCount/${scenes.size} scenes",
+                            createdAt = startMs,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    return@withContext ProjectStatus.PAUSED
+                }
+
+                // Load previous scene's tail frame for continuity if regenerating a single scene
+                if (prevTailBitmap == null && i > 0) {
+                    val prevTailFile = File(qcSampleDir, "${scenes[i - 1].id}_tail.png")
+                    if (prevTailFile.exists()) {
+                        prevTailBitmap = BitmapFactory.decodeFile(prevTailFile.absolutePath)
+                    }
+                }
+
+                val runningScene = sc.copy(status = SceneStatus.RUNNING.id, lastError = null)
+                scenes[i] = runningScene
+                db.sceneDao().updateScene(runningScene)
+
+                val clipFile = File(projectDir, "${sc.id}.mp4")
+                var nextTailBitmap: Bitmap? = null
+                try {
+                    renderEngine.synthesizeSceneClip(
+                        scene = runningScene,
+                        width = width,
+                        height = height,
+                        visualStyle = project.visualStyle,
+                        referenceImageUri = project.referenceImageUri,
+                        outputClipFile = clipFile,
+                        fps = project.fps,
+                        colorGradeId = project.colorGrade,
+                        prevSceneTailBitmap = prevTailBitmap,
+                        onTailFrameReady = { tail ->
+                            nextTailBitmap = tail
+                            runCatching {
+                                File(qcSampleDir, "${sc.id}_tail.png").outputStream().use { os ->
+                                    tail.compress(Bitmap.CompressFormat.PNG, 90, os)
+                                }
+                            }
+                        },
+                        onVerificationSamplesReady = { samples ->
+                            try {
+                                qcSampleDir.listFiles { f -> f.name.startsWith("${sc.id}_s") }?.forEach { it.delete() }
+                                samples.forEachIndexed { sIdx, bmp ->
+                                    File(qcSampleDir, "${sc.id}_s${sIdx}.png").outputStream().use { os ->
+                                        bmp.compress(Bitmap.CompressFormat.PNG, 90, os)
+                                    }
+                                    bmp.recycle()
+                                }
+                            } catch (e: Throwable) {
+                                samples.forEach { it.recycle() }
+                                Log.w(TAG, "Failed saving QC verification samples: ${e.message}")
+                            }
+                        }
+                    )
+                    if (nextTailBitmap != null) {
+                        prevTailBitmap?.recycle()
+                        prevTailBitmap = nextTailBitmap
+                    }
+                    if (!clipFile.exists() || clipFile.length() < 32L) {
+                        throw IllegalStateException("Encoded clip missing or empty")
+                    }
+                    val doneScene = runningScene.copy(
+                        status = SceneStatus.COMPLETED.id,
+                        clipPath = clipFile.absolutePath,
+                        lastError = null
+                    )
+                    scenes[i] = doneScene
+                    db.sceneDao().updateScene(doneScene)
+                } catch (t: Throwable) {
                 val excType = t::class.java.simpleName
                 val detail = t.message?.takeIf { it.isNotBlank() }
                     ?: t.cause?.message?.takeIf { it.isNotBlank() }
@@ -314,19 +360,23 @@ class VisionRepository(
                     updatedAt = System.currentTimeMillis()
                 )
             )
-            db.generationJobDao().upsertJob(
-                GenerationJobEntity(
-                    id = jobId,
-                    projectId = projectId,
-                    jobType = "scene_synth",
-                    computeTarget = "FL-Tiny Structural Synth",
-                    status = if (failureMsg != null) "running_with_errors" else "running",
-                    progress = prog,
-                    logMessage = failureMsg ?: "Completed $completedCount/${scenes.size} scenes",
-                    createdAt = startMs,
-                    updatedAt = System.currentTimeMillis()
+                db.generationJobDao().upsertJob(
+                    GenerationJobEntity(
+                        id = jobId,
+                        projectId = projectId,
+                        jobType = "scene_synth",
+                        computeTarget = "FL-Tiny Structural Synth",
+                        status = if (failureMsg != null) "running_with_errors" else "running",
+                        progress = prog,
+                        logMessage = failureMsg ?: "Completed $completedCount/${scenes.size} scenes",
+                        createdAt = startMs,
+                        updatedAt = System.currentTimeMillis()
+                    )
                 )
-            )
+            }
+        } finally {
+            prevTailBitmap?.recycle()
+            prevTailBitmap = null
         }
 
         val finalDone = scenes.count { it.status == SceneStatus.COMPLETED.id }
@@ -454,8 +504,30 @@ class VisionRepository(
         val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
         val (expW, expH) = arPreset.dimensionsFor(resPreset.shortSidePx)
 
+        val isImageToVideo = project.mode == ProjectMode.IMAGE_TO_VIDEO.id || !project.referenceImageUri.isNullOrBlank()
+        val refBitmapForQc = project.referenceImageUri?.takeIf { it.isNotBlank() }?.let { uri ->
+            renderEngine.loadScaledBitmap(uri, expW, expH)
+        }
+        val qcSampleDir = File(projectDir, ".qc_samples")
+        val qcSampleFiles = scenes.flatMap { sc ->
+            qcSampleDir.listFiles { f -> f.name.startsWith("${sc.id}_s") && f.name.endsWith(".png") }
+                ?.sortedBy { it.name }
+                ?: emptyList()
+        }.let { all ->
+            if (all.size <= 12) all else {
+                val step = maxOf(1, all.size / 12)
+                all.filterIndexed { idx, _ -> idx % step == 0 }.take(12)
+            }
+        }
+        val qcSampleBitmaps = qcSampleFiles.mapNotNull { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
+
         try {
             val rawValidation = renderEngine.assembleFinalMp4(clipFiles, outMp4, fps = project.fps)
+            val nativeLabel = if (isImageToVideo) {
+                "FL-Tiny Procedural I2V Motion (Non-Neural, 480p)"
+            } else {
+                "FL-Tiny 480p Structural Synth (On-Device Procedural Preview)"
+            }
             val qcReport = FlCinemaEngine.inspectOnDeviceExport(
                 mp4File = outMp4,
                 expectedWidth = expW,
@@ -463,12 +535,27 @@ class VisionRepository(
                 expectedFps = project.fps,
                 audioWavFile = project.voiceAudioPath?.let { File(it) },
                 isNativeSynthesis = false,
-                nativeModelRes = "FL-Tiny 480p Structural Synth (On-Device Procedural Preview)"
+                nativeModelRes = nativeLabel,
+                referenceBitmap = refBitmapForQc,
+                isImageToVideo = isImageToVideo,
+                preCapturedSamples = qcSampleBitmaps,
+                engineKind = "procedural_non_neural"
             )
             val validation = rawValidation.copy(qcReport = qcReport)
-            val finalValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+            val containerValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+            val i2vQcGateOk = !isImageToVideo || qcReport.passed
+            val finalValid = containerValid && i2vQcGateOk
             val nextStatus = if (finalValid) ProjectStatus.COMPLETED else ProjectStatus.FAILED
-            val errMsg = if (finalValid) null else validation.message
+            val errMsg = when {
+                finalValid -> null
+                !i2vQcGateOk -> qcReport.findings.firstOrNull {
+                    it.contains("Zoom", ignoreCase = true) ||
+                        it.contains("Static", ignoreCase = true) ||
+                        it.contains("drifted", ignoreCase = true) ||
+                        it.contains("Verify", ignoreCase = true)
+                } ?: qcReport.findings.lastOrNull() ?: "Image-to-Video motion quality verification failed."
+                else -> validation.message
+            }
 
             db.projectDao().upsertProject(
                 project.copy(
@@ -487,12 +574,15 @@ class VisionRepository(
             logJob(
                 projectId = projectId,
                 jobType = "mp4_render",
-                computeTarget = "FL-Render + FL-Cinema QC",
+                computeTarget = if (isImageToVideo) "FL-ImageMotion (Non-Neural) + QC" else "FL-Render + FL-Cinema QC",
                 status = if (finalValid) "completed" else "failed",
                 progress = 1f,
-                message = "${validation.message} • QC ${if (qcReport.passed) "PASSED" else "WARNING"}"
+                message = "${errMsg ?: validation.message} • QC ${if (qcReport.passed) "PASSED" else "FAILED"}"
             )
-            Log.i(TAG, "Final MP4 render finished for $projectId: status=${nextStatus.id} file=${outMp4.name} (${validation.sizeBytes} bytes)")
+            Log.i(TAG, "Final MP4 render finished for $projectId: status=${nextStatus.id} file=${outMp4.name} (${validation.sizeBytes} bytes, nonAffine=${qcReport.nonAffineMotionScore})")
+            if (!i2vQcGateOk) {
+                throw IllegalStateException(errMsg)
+            }
             validation
         } catch (t: Throwable) {
             val errMsg = "Final MP4 assembly failed [${t::class.java.simpleName}]: ${t.message ?: "unknown muxer error"}"
@@ -506,6 +596,9 @@ class VisionRepository(
             )
             logJob(projectId, "mp4_render", "FL-Render + FL-Cinema QC", "failed", 0f, errMsg)
             throw IllegalStateException(errMsg, t)
+        } finally {
+            refBitmapForQc?.recycle()
+            qcSampleBitmaps.forEach { it.recycle() }
         }
     }
 
@@ -617,16 +710,7 @@ class VisionRepository(
             var jobState = if (!existingJobId.isNullOrBlank() && (project.status == ProjectStatus.PAUSED.id || project.status == ProjectStatus.FAILED.id)) {
                 api.resumeJob(bearer, existingJobId)
             } else {
-                val refB64 = project.referenceImageUri?.let { uriStr ->
-                    runCatching {
-                        context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { stream ->
-                            val bytes = stream.readBytes()
-                            if (bytes.size <= 5 * 1024 * 1024) {
-                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                            } else null
-                        }
-                    }.getOrNull()
-                }
+                val refB64 = readReferenceImageBase64(project.referenceImageUri)
                 api.generateUnified(
                     bearerToken = bearer,
                     request = com.example.data.remote.WorkerUnifiedGenerateRequest(
@@ -890,16 +974,7 @@ class VisionRepository(
             var jobState = if (retryExistingJobId != null) {
                 api.retryJob(bearer, retryExistingJobId)
             } else {
-                val refB64 = project.referenceImageUri?.let { uriStr ->
-                    runCatching {
-                        context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { stream ->
-                            val bytes = stream.readBytes()
-                            if (bytes.size <= 5 * 1024 * 1024) {
-                                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                            } else null
-                        }
-                    }.getOrNull()
-                }
+                val refB64 = readReferenceImageBase64(project.referenceImageUri)
                 val workerScenes = scenes.map { sc ->
                     com.example.data.remote.WorkerSceneDto(
                         sceneIndex = sc.sceneIndex,
@@ -1084,6 +1159,30 @@ class VisionRepository(
 
     suspend fun updateWorkerSettings(url: String, token: String) = settings.updateWorkerConfig(url, token)
     suspend fun setDarkTheme(enabled: Boolean) = settings.setDarkTheme(enabled)
+
+    private fun readReferenceImageBase64(uriStr: String?): String? {
+        if (uriStr.isNullOrBlank()) return null
+        return runCatching {
+            val bytes: ByteArray? = when {
+                uriStr.startsWith("content://", ignoreCase = true) -> {
+                    context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { it.readBytes() }
+                }
+                uriStr.startsWith("file://", ignoreCase = true) -> {
+                    val path = android.net.Uri.parse(uriStr).path
+                    if (!path.isNullOrBlank() && File(path).exists()) File(path).readBytes()
+                    else context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { it.readBytes() }
+                }
+                else -> {
+                    val f = File(uriStr)
+                    if (f.exists() && f.isFile) f.readBytes()
+                    else context.contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { it.readBytes() }
+                }
+            }
+            if (bytes != null && bytes.isNotEmpty() && bytes.size <= 5 * 1024 * 1024) {
+                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            } else null
+        }.getOrNull()
+    }
 
     private suspend fun logJob(
         projectId: String,

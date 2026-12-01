@@ -47,6 +47,7 @@ from fl_vision.engines.cinema_engine import (
     get_supported_resolutions,
     inspect_video_quality,
 )
+from fl_vision.engines.diffusers_i2v import generate_diffusers_i2v, probe_diffusers_i2v_status
 from fl_vision.engines.hd_pipeline import estimate_1080p_budget
 from fl_vision.engines.long_context import FLLongContext
 from fl_vision.engines.long_motion import FLLongMotionPlanner
@@ -130,6 +131,14 @@ class WorkerRuntimeState:
         caps = probe_compute_capabilities(self.storage_dir)
         records = [r.to_dict() for r in self.ckpt_mgr.load_registry() if r.is_trained]
         has_dit = any(r["model_id"] == "fl-dit-1.0" and r["is_trained"] for r in records)
+        diffusers_status = probe_diffusers_i2v_status()
+        if diffusers_status["ready"]:
+            active_i2v = f"diffusers_gpu ({diffusers_status['configured_model']})"
+        elif has_dit and caps.gpu_available:
+            active_i2v = "fl-dit-1.0-gpu"
+        else:
+            active_i2v = "fl-micronet-1.0-cpu"
+        neural_i2v_ready = bool(diffusers_status["ready"] or (has_dit and caps.gpu_available))
         return {
             "status": "ok",
             "engine": "FL-Vision Engine 1.0 (Unified Long-Context & FL-Cinema)",
@@ -140,6 +149,25 @@ class WorkerRuntimeState:
             "supported_fps": [24, 25, 30, 60],
             "max_duration_minutes": 30,
             "budget_1080p_30m": estimate_1080p_budget(1800, 24).to_dict(),
+            "active_i2v_engine": active_i2v,
+            "neural_i2v_ready": neural_i2v_ready,
+            "i2v_backends": [
+                {
+                    "id": "fl-micronet-1.0-cpu",
+                    "ready": self.get_active_learned_checkpoint() is not None,
+                    "reason": "32x32 CPU spatio-temporal prototype (non-affine I2V warping, upscaled preview).",
+                },
+                {
+                    "id": "fl-dit-1.0-gpu",
+                    "ready": bool(has_dit and caps.gpu_available),
+                    "reason": "Requires trained FL-DiT 1.0 + FL-3DVAE weights and CUDA GPU.",
+                },
+                {
+                    "id": "diffusers-i2v",
+                    "ready": bool(diffusers_status["ready"]),
+                    "reason": diffusers_status["reason"],
+                },
+            ],
         }
 
     def _validate_resolution_gate(self, export_width: int, export_height: int) -> None:
@@ -549,41 +577,57 @@ class WorkerRuntimeState:
                         vec = MotionControlVector(mv[0], mv[1], mv[2], mv[3])
 
                 # Automatic recovery (1 internal retry on transient runtime error)
+                diffusers_status = probe_diffusers_i2v_status()
+                use_diffusers_i2v = bool(plan.mode == "image2video" and ref_path and diffusers_status["ready"])
                 inf_res = None
+                used_engine_kind = "neural_diffusers_gpu" if use_diffusers_i2v else "neural_micronet_cpu"
                 last_err: Optional[Exception] = None
                 for attempt in range(2):
                     try:
-                        inf_res = run_learned_micro_inference(
-                            checkpoint_path=ckpt_path,
-                            prompt=sc.visual_prompt,
-                            output_mp4_path=clip_out,
-                            duration_sec=win_dur,
-                            fps=fps,
-                            export_width=width,
-                            export_height=height,
-                            ref_image_path=ref_path,
-                            camera_preset=cam_id,
-                            color_grade=color_grade,
-                            include_cinematic_audio=True,
-                            ambient_kind=ambient_kind,
-                            music_mood=music_mood,
-                            motion=vec,
-                            transition_in=sc.transition_in,
-                            prev_tail_rgb=prev_tail_rgb,
-                            world_palette_rgb=world_state.baseline_palette_rgb if world_state else None,
-                            subtitle_cue=sc.subtitle_text,
-                            audio_time_offset_sec=audio_offset,
-                        )
-                        if inf_res.mp4_valid:
-                            break
+                        if use_diffusers_i2v and ref_path:
+                            generate_diffusers_i2v(
+                                ref_image_path=ref_path,
+                                prompt=sc.visual_prompt,
+                                output_mp4_path=clip_out,
+                                width=width,
+                                height=height,
+                                fps=fps,
+                                duration_sec=win_dur,
+                            )
+                            if validate_mp4_container(clip_out):
+                                break
+                        else:
+                            inf_res = run_learned_micro_inference(
+                                checkpoint_path=ckpt_path,
+                                prompt=sc.visual_prompt,
+                                output_mp4_path=clip_out,
+                                duration_sec=win_dur,
+                                fps=fps,
+                                export_width=width,
+                                export_height=height,
+                                ref_image_path=ref_path,
+                                camera_preset=cam_id,
+                                color_grade=color_grade,
+                                include_cinematic_audio=True,
+                                ambient_kind=ambient_kind,
+                                music_mood=music_mood,
+                                motion=vec,
+                                transition_in=sc.transition_in,
+                                prev_tail_rgb=prev_tail_rgb,
+                                world_palette_rgb=world_state.baseline_palette_rgb if world_state else None,
+                                subtitle_cue=sc.subtitle_text,
+                                audio_time_offset_sec=audio_offset,
+                            )
+                            if inf_res.mp4_valid:
+                                break
                     except Exception as exc:  # noqa: BLE001
                         last_err = exc
                         sc.retry_count += 1
-                if inf_res is None or not inf_res.mp4_valid:
+                if not validate_mp4_container(clip_out) or (not use_diffusers_i2v and (inf_res is None or not inf_res.mp4_valid)):
                     raise RuntimeError(f"Window {sc.scene_id} failed after retry: {last_err}")
 
                 audio_offset += float(win_dur)
-                if inf_res.tail_frame_rgb:
+                if inf_res is not None and inf_res.tail_frame_rgb:
                     prev_tail_rgb = inf_res.tail_frame_rgb
                     if world_state is not None:
                         world_state = world_mgr.update_from_rgb_frame(world_state, prev_tail_rgb)
@@ -622,13 +666,19 @@ class WorkerRuntimeState:
                 if not validate_mp4_container(final_mp4):
                     raise RuntimeError("Final assembled MP4 failed validation.")
                 ckpt_sha = self.get_checkpoint_sha(ckpt_path)
+                final_diff_ready = bool(plan.mode == "image2video" and ref_path and probe_diffusers_i2v_status()["ready"])
+                qc_native_w = width if final_diff_ready else 32
+                qc_native_h = height if final_diff_ready else 32
+                qc_engine_kind = "neural_diffusers_gpu" if final_diff_ready else "neural_micronet_cpu"
                 qc = inspect_video_quality(
                     final_mp4,
-                    native_width=32,
-                    native_height=32,
+                    native_width=qc_native_w,
+                    native_height=qc_native_h,
                     ref_image_ppm=ref_path,
-                    hardware_used="cpu",
+                    hardware_used="cuda" if qc_engine_kind == "neural_diffusers_gpu" else "cpu",
                     checkpoint_sha256=ckpt_sha,
+                    mode=plan.mode,
+                    engine_kind=qc_engine_kind,
                 )
                 qc_path = os.path.join(proj_dir, "qc_report.json")
                 with open(qc_path, "w", encoding="utf-8") as qfh:

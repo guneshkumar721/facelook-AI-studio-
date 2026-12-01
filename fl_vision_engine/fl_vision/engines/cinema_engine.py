@@ -173,9 +173,141 @@ class QualityControlReport:
     final_encoded_resolution: str = ""
     hardware_used: str = "cpu"
     checkpoint_sha256: str = ""
+    engine_kind: str = "neural_micronet_cpu"
+    non_affine_motion_score: float = 0.0
+    mean_frame_delta: float = 0.0
 
     def to_dict(self) -> Dict:
         return asdict(self)
+
+
+def _smooth_3x3_32(px: List[float]) -> List[float]:
+    w = h = 32
+    out = [0.0] * len(px)
+    for y in range(h):
+        ym = max(0, y - 1)
+        yp = min(h - 1, y + 1)
+        for x in range(w):
+            xm = max(0, x - 1)
+            xp = min(w - 1, x + 1)
+            o = (y * w + x) * 3
+            for ch in range(3):
+                s = (
+                    px[(ym * w + xm) * 3 + ch]
+                    + 2.0 * px[(ym * w + x) * 3 + ch]
+                    + px[(ym * w + xp) * 3 + ch]
+                    + 2.0 * px[(y * w + xm) * 3 + ch]
+                    + 4.0 * px[o + ch]
+                    + 2.0 * px[(y * w + xp) * 3 + ch]
+                    + px[(yp * w + xm) * 3 + ch]
+                    + 2.0 * px[(yp * w + x) * 3 + ch]
+                    + px[(yp * w + xp) * 3 + ch]
+                )
+                out[o + ch] = s / 16.0
+    return out
+
+
+def _eval_affine_mad_32(prev_px: List[float], curr_px: List[float], scale: float, dx: float, dy: float) -> float:
+    w = 32
+    cx = cy = 15.5
+    mad = 0.0
+    cnt = 0
+    for y in range(3, 25, 2):
+        sy = ((y - cy) / scale) + cy - dy
+        sy_c = 0.0 if sy < 0.0 else (31.0 if sy > 31.0 else sy)
+        iy0 = int(sy_c)
+        iy1 = min(31, iy0 + 1)
+        fy = sy_c - iy0
+        for x in range(3, 29, 2):
+            sx = ((x - cx) / scale) + cx - dx
+            sx_c = 0.0 if sx < 0.0 else (31.0 if sx > 31.0 else sx)
+            ix0 = int(sx_c)
+            ix1 = min(31, ix0 + 1)
+            fx = sx_c - ix0
+            co = (y * w + x) * 3
+            i00 = (iy0 * w + ix0) * 3
+            i10 = (iy0 * w + ix1) * 3
+            i01 = (iy1 * w + ix0) * 3
+            i11 = (iy1 * w + ix1) * 3
+            for ch in range(3):
+                top = prev_px[i00 + ch] + (prev_px[i10 + ch] - prev_px[i00 + ch]) * fx
+                bot = prev_px[i01 + ch] + (prev_px[i11 + ch] - prev_px[i01 + ch]) * fx
+                mad += abs(curr_px[co + ch] - (top + (bot - top) * fy))
+            cnt += 3
+    return mad / max(1, cnt)
+
+
+def _best_affine_residual_32(prev_px: List[float], curr_px: List[float]) -> float:
+    prev_s = _smooth_3x3_32(prev_px)
+    curr_s = _smooth_3x3_32(curr_px)
+
+    w = 32
+    raw_sum = 0.0
+    raw_cnt = 0
+    for y in range(3, 25, 2):
+        for x in range(3, 29, 2):
+            o = (y * w + x) * 3
+            raw_sum += abs(curr_s[o] - prev_s[o]) + abs(curr_s[o + 1] - prev_s[o + 1]) + abs(curr_s[o + 2] - prev_s[o + 2])
+            raw_cnt += 3
+    raw_mad_s = raw_sum / max(1, raw_cnt)
+
+    best_mad = 1e9
+    best_sc, best_dx, best_dy = 1.0, 0.0, 0.0
+    for sc in (0.90, 0.93, 0.96, 0.985, 1.0, 1.015, 1.04, 1.07, 1.10):
+        for dx in (-3.0, -1.5, 0.0, 1.5, 3.0):
+            for dy in (-3.0, -1.5, 0.0, 1.5, 3.0):
+                m = _eval_affine_mad_32(prev_s, curr_s, sc, dx, dy)
+                if m < best_mad:
+                    best_mad = m
+                    best_sc, best_dx, best_dy = sc, dx, dy
+    opt_sc, opt_dx, opt_dy = best_sc, best_dx, best_dy
+    for ds in (-2, -1, 0, 1, 2):
+        sc = opt_sc + ds * 0.005
+        for ddx in (-2, -1, 0, 1, 2):
+            dx = opt_dx + ddx * 0.30
+            for ddy in (-2, -1, 0, 1, 2):
+                dy = opt_dy + ddy * 0.30
+                m = _eval_affine_mad_32(prev_s, curr_s, sc, dx, dy)
+                if m < best_mad:
+                    best_mad = m
+                    best_sc, best_dx, best_dy = sc, dx, dy
+
+    # Aligned quadrant residual variance (using optimal global affine warp)
+    q_sums = [0.0, 0.0, 0.0, 0.0]
+    q_cnts = [0, 0, 0, 0]
+    cx = cy = 15.5
+    for y in range(3, 25):
+        top_half = 0 if y < 14 else 1
+        sy = ((y - cy) / best_sc) + cy - best_dy
+        sy_c = 0.0 if sy < 0.0 else (31.0 if sy > 31.0 else sy)
+        iy0 = int(sy_c)
+        iy1 = min(31, iy0 + 1)
+        fy = sy_c - iy0
+        for x in range(3, 29):
+            q = top_half * 2 + (0 if x < 16 else 1)
+            sx = ((x - cx) / best_sc) + cx - best_dx
+            sx_c = 0.0 if sx < 0.0 else (31.0 if sx > 31.0 else sx)
+            ix0 = int(sx_c)
+            ix1 = min(31, ix0 + 1)
+            fx = sx_c - ix0
+            o = (y * w + x) * 3
+            i00 = (iy0 * w + ix0) * 3
+            i10 = (iy0 * w + ix1) * 3
+            i01 = (iy1 * w + ix0) * 3
+            i11 = (iy1 * w + ix1) * 3
+            for ch in range(3):
+                top = prev_s[i00 + ch] + (prev_s[i10 + ch] - prev_s[i00 + ch]) * fx
+                bot = prev_s[i01 + ch] + (prev_s[i11 + ch] - prev_s[i01 + ch]) * fx
+                q_sums[q] += abs(curr_s[o + ch] - (top + (bot - top) * fy))
+            q_cnts[q] += 3
+
+    q_mads = [q_sums[i] / max(1, q_cnts[i]) for i in range(4)]
+    q_mean = sum(q_mads) * 0.25
+    q_std = math.sqrt(sum((v - q_mean) ** 2 for v in q_mads) * 0.25)
+
+    unexplained_ratio = min(1.0, best_mad / max(raw_mad_s, 1e-5))
+    return best_mad * (unexplained_ratio ** 1.5) + q_std * 0.45
+
 
 
 def inspect_video_quality(
@@ -185,6 +317,8 @@ def inspect_video_quality(
     ref_image_ppm: Optional[str] = None,
     hardware_used: str = "cpu",
     checkpoint_sha256: str = "",
+    mode: str = "text2video",
+    engine_kind: str = "neural_micronet_cpu",
 ) -> QualityControlReport:
     """
     Real pre-export Quality Control inspector using ffprobe + ffmpeg frame decoding.
@@ -255,6 +389,8 @@ def inspect_video_quality(
     dup_count = 0
     psnrs: List[float] = []
     lumas: List[float] = []
+    raw_deltas: List[float] = []
+    non_affine_residuals: List[float] = []
     discontinuities = 0
     frame_count = 0
     identity_score = 1.0
@@ -290,8 +426,10 @@ def inspect_video_quality(
                     sum(rpx[2::3]) / max(1, len(rpx) // 3),
                 )
 
+        affine_step = max(1, frame_count // 9)
         id_scores: List[float] = []
-        for fpath in frame_files:
+        last_motion_px: Optional[List[float]] = None
+        for f_i, fpath in enumerate(frame_files):
             _, _, px = read_ppm_rgb(fpath)
             luma = sum(px) / max(1, len(px))
             lumas.append(luma)
@@ -305,12 +443,19 @@ def inspect_video_quality(
 
             if prev_px is not None:
                 mse = sum((a - b) ** 2 for a, b in zip(prev_px, px)) / max(1, len(px))
-                if mse < 1e-7:
+                mad = sum(abs(a - b) for a, b in zip(prev_px, px)) / max(1, len(px))
+                raw_deltas.append(mad)
+                if mse < 1e-5 and mad < 0.0015:
                     dup_count += 1
                 psnr = 100.0 if mse < 1e-10 else 10.0 * math.log10(1.0 / mse)
                 psnrs.append(psnr)
                 if psnr < 16.0:
                     discontinuities += 1
+            if last_motion_px is not None and (f_i % affine_step == 0 or f_i == frame_count - 1):
+                non_affine_residuals.append(_best_affine_residual_32(last_motion_px, px))
+                last_motion_px = px
+            elif last_motion_px is None:
+                last_motion_px = px
             prev_px = px
 
         if id_scores:
@@ -319,6 +464,10 @@ def inspect_video_quality(
     dup_ratio = round(dup_count / max(1, frame_count - 1), 3)
     if dup_ratio > 0.25:
         findings.append(f"High duplicate-frame ratio ({dup_ratio * 100:.1f}%) detected.")
+
+    mean_frame_delta = round(sum(raw_deltas) / max(1, len(raw_deltas)), 4) if raw_deltas else 0.0
+    avg_res = (sum(non_affine_residuals) / max(1, len(non_affine_residuals))) if non_affine_residuals else 0.0
+    non_affine_motion_score = round(min(1.0, avg_res * 4.5), 4) if mean_frame_delta >= 0.002 else 0.0
 
     luma_deltas = [abs(lumas[i] - lumas[i - 1]) for i in range(1, len(lumas))]
     flicker_score = round(sum(luma_deltas) / max(1, len(luma_deltas)), 4)
@@ -329,6 +478,19 @@ def inspect_video_quality(
     if discontinuities > 0:
         findings.append(f"Detected {discontinuities} abrupt frame discontinuities.")
 
+    i2v_motion_ok = True
+    if mode == "image2video":
+        if mean_frame_delta < 0.005 or non_affine_motion_score < 0.045:
+            i2v_motion_ok = False
+            findings.append(
+                f"Zoom/pan-only or insufficient localized motion detected for Image-to-Video "
+                f"(non_affine={non_affine_motion_score}, delta={mean_frame_delta})."
+            )
+        else:
+            findings.append(
+                f"Verified non-affine temporal motion (non_affine={non_affine_motion_score}, delta={mean_frame_delta})."
+            )
+
     passed = (
         width > 0
         and height > 0
@@ -336,6 +498,7 @@ def inspect_video_quality(
         and dup_ratio <= 0.25
         and flicker_score <= 0.12
         and audio_sync_delta_ms <= 500.0
+        and i2v_motion_ok
     )
     if passed and not findings:
         findings.append("All cinematic QC checks passed.")
@@ -366,4 +529,7 @@ def inspect_video_quality(
         final_encoded_resolution=final_res_str,
         hardware_used=hardware_used,
         checkpoint_sha256=checkpoint_sha256,
+        engine_kind=engine_kind,
+        non_affine_motion_score=non_affine_motion_score,
+        mean_frame_delta=mean_frame_delta,
     )

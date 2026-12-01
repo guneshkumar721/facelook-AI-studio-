@@ -222,6 +222,8 @@ def run_learned_micro_inference(
             ref_image_ppm=ref_ppm,
             hardware_used="cpu",
             checkpoint_sha256=ckpt_sha,
+            mode="image2video" if ref_image_path else "text2video",
+            engine_kind="neural_micronet_cpu",
         )
 
     valid = validate_mp4_container(output_mp4_path)

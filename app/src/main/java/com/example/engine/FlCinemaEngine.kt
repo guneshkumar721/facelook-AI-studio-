@@ -1,5 +1,6 @@
 package com.example.engine
 
+import android.graphics.Bitmap
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -118,7 +119,10 @@ object FlCinemaEngine {
             upscaledResolution = dto.upscaledResolution.ifBlank {
                 if (dto.isUpscaledOutput) "${dto.width}x${dto.height}" else "none"
             },
-            finalEncodedResolution = dto.finalEncodedResolution.ifBlank { "${dto.width}x${dto.height}" }
+            finalEncodedResolution = dto.finalEncodedResolution.ifBlank { "${dto.width}x${dto.height}" },
+            engineKind = dto.engineKind,
+            nonAffineMotionScore = dto.nonAffineMotionScore,
+            meanFrameDelta = dto.meanFrameDelta
         )
     }
 
@@ -129,7 +133,11 @@ object FlCinemaEngine {
         expectedFps: Int,
         audioWavFile: File?,
         isNativeSynthesis: Boolean = false,
-        nativeModelRes: String = "On-Device Procedural Canvas"
+        nativeModelRes: String = "On-Device Procedural Canvas",
+        referenceBitmap: Bitmap? = null,
+        isImageToVideo: Boolean = false,
+        preCapturedSamples: List<Bitmap> = emptyList(),
+        engineKind: String = "procedural_non_neural"
     ): QualityControlReport {
         val findings = mutableListOf<String>()
         if (!mp4File.exists() || mp4File.length() < 32L) {
@@ -234,13 +242,44 @@ object FlCinemaEngine {
         if (audioWavFile != null && audioWavFile.exists() && !hasEmbeddedAudio) {
             findings.add("Synchronized WAV mix generated alongside MP4 (${audioWavFile.name}).")
         }
+
+        // Real frame-difference & anti-zoom-only verification
+        val extracted = I2vMotionValidator.extractFramesFromMp4(mp4File, maxSamples = 10)
+        val motionMetrics: I2vMotionValidator.FrameMotionMetrics? = try {
+            val framesForAnalysis = if (extracted.size >= 2) extracted else preCapturedSamples
+            if (framesForAnalysis.size >= 2 || isImageToVideo) {
+                I2vMotionValidator.analyzeFrameSequence(
+                    sampledFrames = framesForAnalysis,
+                    referenceBitmap = referenceBitmap,
+                    isImageToVideo = isImageToVideo
+                )
+            } else null
+        } finally {
+            extracted.forEach { it.recycle() }
+        }
+
+        var motionValid = true
+        if (motionMetrics != null) {
+            findings.add(motionMetrics.summaryFinding)
+            if (motionMetrics.duplicateFrameRatio > 0.25f) {
+                motionValid = false
+            }
+            if (isImageToVideo && !motionMetrics.isGenuineLocalMotion) {
+                motionValid = false
+            }
+        } else if (isImageToVideo) {
+            motionValid = false
+            findings.add("Unable to verify pixel-level Image-to-Video motion frames.")
+        }
+
         if (findings.isEmpty()) {
             findings.add("Pre-export QC checks passed cleanly.")
         }
 
         val durSec = if (videoDurMs > 0L) videoDurMs / 1000f else 0f
+        val containerValid = hasAtoms && (hasVideoTrack || mp4File.length() > 128L)
         return QualityControlReport(
-            passed = hasAtoms && (hasVideoTrack || mp4File.length() > 128L),
+            passed = containerValid && motionValid,
             codec = codec,
             width = detectedW,
             height = detectedH,
@@ -249,17 +288,20 @@ object FlCinemaEngine {
             frameCount = if (sampleCount > 0) sampleCount else (durSec * detectedFps).toInt(),
             nativeModelResolution = nativeModelRes,
             isUpscaledOutput = isUpscaled,
-            duplicateFrameCount = 0,
-            duplicateFrameRatio = 0f,
-            flickerScore = 0.01f,
-            temporalSmoothnessPsnr = 32.0f,
-            sceneDiscontinuityCount = 0,
+            duplicateFrameCount = motionMetrics?.duplicateFrameCount ?: 0,
+            duplicateFrameRatio = motionMetrics?.duplicateFrameRatio ?: 0f,
+            flickerScore = motionMetrics?.flickerScore ?: 0.01f,
+            temporalSmoothnessPsnr = motionMetrics?.temporalSmoothnessPsnr ?: 32.0f,
+            sceneDiscontinuityCount = motionMetrics?.sceneDiscontinuityCount ?: 0,
             audioPresent = audioReady,
             audioSyncDeltaMs = syncDeltaMs,
-            subjectIdentityScore = 1.0f,
+            subjectIdentityScore = motionMetrics?.subjectIdentityScore ?: 1.0f,
             findings = findings,
             upscaledResolution = if (isUpscaled) "${detectedW}x${detectedH}" else "none",
-            finalEncodedResolution = "${detectedW}x${detectedH}"
+            finalEncodedResolution = "${detectedW}x${detectedH}",
+            engineKind = engineKind,
+            nonAffineMotionScore = motionMetrics?.nonAffineMotionScore ?: 0f,
+            meanFrameDelta = motionMetrics?.meanFrameDelta ?: 0f
         )
     }
 
