@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.FaceLookVisionApp
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -34,6 +36,10 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
+    companion object {
+        private const val TAG = "StudioViewModel"
+    }
+
     private val app = application as FaceLookVisionApp
     private val repo = app.repository
 
@@ -220,14 +226,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _isBusy.value = false
                 startUnifiedFilm(id)
             } catch (t: Throwable) {
-                _statusBanner.value = "Generation setup error: ${t.message}"
+                Log.e(TAG, "createAndAutoGenerateFilm setup error", t)
+                _statusBanner.value = "Generation setup error: ${t.message ?: t::class.java.simpleName}"
                 _isBusy.value = false
             }
         }
     }
 
     fun startUnifiedFilm(projectId: String) {
-        if (activeSynthJob?.isActive == true) return
+        if (activeSynthJob?.isActive == true) {
+            Log.w(TAG, "startUnifiedFilm skipped: another generation job is already active")
+            _statusBanner.value = "Another generation task is currently running. Pause or cancel it first."
+            return
+        }
         pauseRequested.set(false)
         cancelRequested.set(false)
         activeSynthJob = viewModelScope.launch {
@@ -243,7 +254,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     _statusBanner.value = "Film Ready: ${validation.message}"
                     refreshTelemetry()
                 }.onFailure { err ->
-                    _statusBanner.value = err.message ?: "Generation stopped"
+                    Log.e(TAG, "startUnifiedFilm failed for $projectId", err)
+                    _statusBanner.value = err.message?.takeIf { it.isNotBlank() }
+                        ?: "Generation stopped [${err::class.java.simpleName}]"
                     refreshTelemetry()
                 }
             } finally {
@@ -253,7 +266,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun startOrResumeSynthesis(projectId: String, singleSceneId: String? = null) {
-        if (activeSynthJob?.isActive == true) return
+        if (activeSynthJob?.isActive == true) {
+            Log.w(TAG, "startOrResumeSynthesis skipped: activeSynthJob is already running")
+            _statusBanner.value = "Another generation task is currently running."
+            return
+        }
         pauseRequested.set(false)
         cancelRequested.set(false)
         activeSynthJob = viewModelScope.launch {
@@ -265,10 +282,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     shouldCancel = { cancelRequested.get() },
                     shouldPause = { pauseRequested.get() }
                 )
-                _statusBanner.value = "On-device FL-Tiny baseline: ${resultStatus.label}"
+                if (resultStatus == com.example.data.model.ProjectStatus.FAILED) {
+                    val errDetail = repo.observeProject(projectId).firstOrNull()?.errorMessage
+                    _statusBanner.value = errDetail ?: "FL-Tiny synthesis failed; inspect scene diagnostics."
+                } else {
+                    _statusBanner.value = "On-device FL-Tiny Structural Synth: ${resultStatus.label}"
+                }
                 refreshTelemetry()
             } catch (t: Throwable) {
-                _statusBanner.value = "Synthesis failed: ${t.message}"
+                Log.e(TAG, "startOrResumeSynthesis exception for $projectId", t)
+                _statusBanner.value = "Synthesis failed: ${t.message ?: t::class.java.simpleName}"
+                refreshTelemetry()
             } finally {
                 _isBusy.value = false
             }

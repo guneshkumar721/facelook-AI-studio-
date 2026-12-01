@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.util.Log
 import com.example.data.local.FaceLookDatabase
 import com.example.data.local.GenerationJobEntity
 import com.example.data.local.ModelVersionEntity
@@ -44,6 +45,10 @@ class VisionRepository(
     private val voiceEngine: FlVoiceAndSubtitleEngine,
     private val renderEngine: FlRenderEngine
 ) {
+    companion object {
+        private const val TAG = "VisionRepository"
+    }
+
     val allProjects: Flow<List<ProjectEntity>> = db.projectDao().observeAllProjects()
     val recentJobs: Flow<List<GenerationJobEntity>> = db.generationJobDao().observeRecentJobs()
     val models: Flow<List<ModelVersionEntity>> = db.modelRegistryDao().observeModels()
@@ -145,16 +150,39 @@ class VisionRepository(
         shouldCancel: () -> Boolean = { false },
         shouldPause: () -> Boolean
     ): ProjectStatus = withContext(Dispatchers.IO) {
-        val project = db.projectDao().getProject(projectId) ?: return@withContext ProjectStatus.FAILED
-        val scenes = db.sceneDao().getScenes(projectId).toMutableList()
-        if (scenes.isEmpty()) return@withContext ProjectStatus.FAILED
+        val project = db.projectDao().getProject(projectId) ?: run {
+            Log.e(TAG, "synthesizeScenes failed: projectId=$projectId not found")
+            return@withContext ProjectStatus.FAILED
+        }
+        val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }.toMutableList()
+        if (scenes.isEmpty()) {
+            val emptyErr = "Storyboard has 0 scenes for '${project.title}'. Recreate storyboard before synthesizing."
+            Log.e(TAG, emptyErr)
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.FAILED.id,
+                    errorMessage = emptyErr,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(projectId, "scene_synth", "FL-Tiny Structural Synth", "failed", 0f, emptyErr)
+            return@withContext ProjectStatus.FAILED
+        }
 
         val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
         if (resPreset.requiresTrainedDit) {
-            throw IllegalStateException(
-                "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
-                    "On-device FL-Tiny Synth supports up to 480p SD only."
+            val gateMsg = "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
+                "On-device FL-Tiny Synth supports up to 480p SD only."
+            Log.w(TAG, "Blocked local synth for $projectId: $gateMsg")
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.FAILED.id,
+                    errorMessage = gateMsg,
+                    updatedAt = System.currentTimeMillis()
+                )
             )
+            logJob(projectId, "scene_synth", "FL-DiT Hardware Gate", "failed", 0f, gateMsg)
+            throw IllegalStateException(gateMsg)
         }
         val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
         val (width, height) = arPreset.dimensionsFor(resPreset.shortSidePx)
@@ -260,11 +288,17 @@ class VisionRepository(
                 scenes[i] = doneScene
                 db.sceneDao().updateScene(doneScene)
             } catch (t: Throwable) {
-                failureMsg = t.message ?: "Scene synthesis error"
+                val excType = t::class.java.simpleName
+                val detail = t.message?.takeIf { it.isNotBlank() }
+                    ?: t.cause?.message?.takeIf { it.isNotBlank() }
+                    ?: "Unknown codec or I/O error"
+                val sceneErr = "Scene ${sc.sceneIndex + 1} (${sc.title}) failed [$excType]: $detail"
+                Log.e(TAG, sceneErr, t)
+                failureMsg = sceneErr
                 val failedScene = runningScene.copy(
                     status = SceneStatus.FAILED.id,
                     retryCount = runningScene.retryCount + 1,
-                    lastError = failureMsg
+                    lastError = sceneErr
                 )
                 scenes[i] = failedScene
                 db.sceneDao().updateScene(failedScene)
@@ -275,6 +309,7 @@ class VisionRepository(
             db.projectDao().upsertProject(
                 project.copy(
                     completedScenes = completedCount,
+                    errorMessage = failureMsg,
                     updatedAt = System.currentTimeMillis()
                 )
             )
@@ -284,9 +319,9 @@ class VisionRepository(
                     projectId = projectId,
                     jobType = "scene_synth",
                     computeTarget = "FL-Tiny Structural Synth",
-                    status = "running",
+                    status = if (failureMsg != null) "running_with_errors" else "running",
                     progress = prog,
-                    logMessage = "Completed $completedCount/${scenes.size} scenes",
+                    logMessage = failureMsg ?: "Completed $completedCount/${scenes.size} scenes",
                     createdAt = startMs,
                     updatedAt = System.currentTimeMillis()
                 )
@@ -298,13 +333,25 @@ class VisionRepository(
         val nextStatus = when {
             allDone -> ProjectStatus.READY_TO_RENDER
             failureMsg != null -> ProjectStatus.FAILED
+            onlySceneId != null -> ProjectStatus.STORYBOARDED
             else -> ProjectStatus.PAUSED
         }
+        val finalErr = if (nextStatus == ProjectStatus.FAILED) {
+            failureMsg ?: scenes.firstOrNull { !it.lastError.isNullOrBlank() }?.lastError
+                ?: "One or more scenes failed during on-device synthesis."
+        } else null
+
+        if (finalErr != null) {
+            Log.e(TAG, "synthesizeScenes finished with FAILED status for $projectId: $finalErr")
+        } else {
+            Log.i(TAG, "synthesizeScenes finished for $projectId: $finalDone/${scenes.size} scenes (${nextStatus.id})")
+        }
+
         db.projectDao().upsertProject(
             project.copy(
                 status = nextStatus.id,
                 completedScenes = finalDone,
-                errorMessage = failureMsg,
+                errorMessage = finalErr,
                 updatedAt = System.currentTimeMillis()
             )
         )
@@ -316,7 +363,7 @@ class VisionRepository(
                 computeTarget = "FL-Tiny Structural Synth",
                 status = if (allDone) "completed" else "failed",
                 progress = finalDone.toFloat() / scenes.size.toFloat(),
-                logMessage = failureMsg ?: "All $finalDone scenes synthesized & ready for MP4 assembly",
+                logMessage = finalErr ?: "All $finalDone scenes synthesized & ready for MP4 assembly",
                 createdAt = startMs,
                 updatedAt = System.currentTimeMillis()
             )
@@ -326,38 +373,53 @@ class VisionRepository(
 
     suspend fun generateVoiceAndSubtitles(projectId: String): Pair<File, String> = withContext(Dispatchers.IO) {
         val project = db.projectDao().getProject(projectId) ?: throw IllegalStateException("Project not found")
-        val scenes = db.sceneDao().getScenes(projectId)
+        val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
         val projectDir = visionCore.getProjectDir(projectId)
-
-        val srtFile = voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
-        val totalDur = scenes.sumOf { it.durationSec }.coerceIn(2, 30)
-        val script = scenes.take(8).joinToString(". ") { it.subtitleText }
         val lang = VoiceLanguage.fromCode(project.voiceLanguage)
-        val (wavFile, voiceNote) = voiceEngine.synthesizeVoiceOrAmbientWav(
-            scriptText = script,
-            language = lang,
-            durationSec = totalDur,
-            outWavFile = File(projectDir, "voice_track.wav"),
-            ambientKind = project.ambientSound,
-            musicMood = project.musicMood
-        )
 
-        db.projectDao().upsertProject(
-            project.copy(
-                srtPath = srtFile.absolutePath,
-                voiceAudioPath = wavFile.absolutePath,
-                updatedAt = System.currentTimeMillis()
+        try {
+            val srtFile = voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
+            val totalDur = scenes.sumOf { it.durationSec }.coerceIn(2, 30)
+            val script = scenes.take(8).joinToString(". ") { it.subtitleText }
+            val (wavFile, voiceNote) = voiceEngine.synthesizeVoiceOrAmbientWav(
+                scriptText = script,
+                language = lang,
+                durationSec = totalDur,
+                outWavFile = File(projectDir, "voice_track.wav"),
+                ambientKind = project.ambientSound,
+                musicMood = project.musicMood
             )
-        )
-        logJob(
-            projectId = projectId,
-            jobType = "voice_synth",
-            computeTarget = "FL-Voice (${lang.label})",
-            status = "completed",
-            progress = 1f,
-            message = "$voiceNote • SRT (${scenes.size} cues)"
-        )
-        srtFile to voiceNote
+
+            db.projectDao().upsertProject(
+                project.copy(
+                    srtPath = srtFile.absolutePath,
+                    voiceAudioPath = wavFile.absolutePath,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(
+                projectId = projectId,
+                jobType = "voice_synth",
+                computeTarget = "FL-Voice (${lang.label})",
+                status = "completed",
+                progress = 1f,
+                message = "$voiceNote • SRT (${scenes.size} cues)"
+            )
+            Log.i(TAG, "Voice & SRT generated for $projectId: $voiceNote")
+            srtFile to voiceNote
+        } catch (t: Throwable) {
+            val errMsg = "Voice/SRT synthesis failed [${t::class.java.simpleName}]: ${t.message ?: "unknown error"}"
+            Log.e(TAG, errMsg, t)
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.FAILED.id,
+                    errorMessage = errMsg,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(projectId, "voice_synth", "FL-Voice (${lang.label})", "failed", 0f, errMsg)
+            throw IllegalStateException(errMsg, t)
+        }
     }
 
     suspend fun renderAndValidateFinalMp4(projectId: String): ExportValidationResult = withContext(Dispatchers.IO) {
@@ -367,12 +429,20 @@ class VisionRepository(
             sc.clipPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 32L }
         }
         if (clipFiles.size != scenes.size || clipFiles.isEmpty()) {
-            throw IllegalStateException("All scenes must be synthesized before final MP4 assembly (${clipFiles.size}/${scenes.size} ready).")
+            val err = "All scenes must be synthesized before final MP4 assembly (${clipFiles.size}/${scenes.size} ready)."
+            Log.e(TAG, err)
+            db.projectDao().upsertProject(
+                project.copy(status = ProjectStatus.FAILED.id, errorMessage = err, updatedAt = System.currentTimeMillis())
+            )
+            logJob(projectId, "mp4_render", "FL-Render + FL-Cinema QC", "failed", 0f, err)
+            throw IllegalStateException(err)
         }
 
         val projectDir = visionCore.getProjectDir(projectId)
-        if (project.srtPath.isNullOrBlank()) {
-            voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
+        val srtPath = if (project.srtPath.isNullOrBlank()) {
+            voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt")).absolutePath
+        } else {
+            project.srtPath
         }
 
         val startMs = System.currentTimeMillis()
@@ -383,42 +453,59 @@ class VisionRepository(
         val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
         val (expW, expH) = arPreset.dimensionsFor(resPreset.shortSidePx)
 
-        val rawValidation = renderEngine.assembleFinalMp4(clipFiles, outMp4)
-        val qcReport = FlCinemaEngine.inspectOnDeviceExport(
-            mp4File = outMp4,
-            expectedWidth = expW,
-            expectedHeight = expH,
-            expectedFps = project.fps,
-            audioWavFile = project.voiceAudioPath?.let { File(it) },
-            isNativeSynthesis = false,
-            nativeModelRes = "FL-Tiny Structural Synth (Procedural Preview)"
-        )
-        val validation = rawValidation.copy(qcReport = qcReport)
-        val finalValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
-        val nextStatus = if (finalValid) ProjectStatus.COMPLETED else ProjectStatus.FAILED
-
-        db.projectDao().upsertProject(
-            project.copy(
-                status = nextStatus.id,
-                finalMp4Path = if (finalValid) outMp4.absolutePath else null,
-                srtPath = File(projectDir, "subtitles.srt").takeIf { it.exists() }?.absolutePath ?: project.srtPath,
-                errorMessage = if (finalValid) null else validation.message,
-                qcReportJson = FlCinemaEngine.toJson(qcReport),
-                nativeResolution = qcReport.nativeModelResolution,
-                upscaledResolution = qcReport.upscaledResolution,
-                finalEncodedResolution = qcReport.finalEncodedResolution,
-                updatedAt = System.currentTimeMillis()
+        try {
+            val rawValidation = renderEngine.assembleFinalMp4(clipFiles, outMp4, fps = project.fps)
+            val qcReport = FlCinemaEngine.inspectOnDeviceExport(
+                mp4File = outMp4,
+                expectedWidth = expW,
+                expectedHeight = expH,
+                expectedFps = project.fps,
+                audioWavFile = project.voiceAudioPath?.let { File(it) },
+                isNativeSynthesis = false,
+                nativeModelRes = "FL-Tiny 480p Structural Synth (On-Device Procedural Preview)"
             )
-        )
-        logJob(
-            projectId = projectId,
-            jobType = "mp4_render",
-            computeTarget = "FL-Render + FL-Cinema QC",
-            status = if (finalValid) "completed" else "failed",
-            progress = 1f,
-            message = "${validation.message} • QC ${if (qcReport.passed) "PASSED" else "WARNING"}"
-        )
-        validation
+            val validation = rawValidation.copy(qcReport = qcReport)
+            val finalValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
+            val nextStatus = if (finalValid) ProjectStatus.COMPLETED else ProjectStatus.FAILED
+            val errMsg = if (finalValid) null else validation.message
+
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = nextStatus.id,
+                    completedScenes = scenes.size,
+                    finalMp4Path = if (finalValid) outMp4.absolutePath else null,
+                    srtPath = srtPath,
+                    errorMessage = errMsg,
+                    qcReportJson = FlCinemaEngine.toJson(qcReport),
+                    nativeResolution = qcReport.nativeModelResolution,
+                    upscaledResolution = qcReport.upscaledResolution,
+                    finalEncodedResolution = qcReport.finalEncodedResolution,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(
+                projectId = projectId,
+                jobType = "mp4_render",
+                computeTarget = "FL-Render + FL-Cinema QC",
+                status = if (finalValid) "completed" else "failed",
+                progress = 1f,
+                message = "${validation.message} • QC ${if (qcReport.passed) "PASSED" else "WARNING"}"
+            )
+            Log.i(TAG, "Final MP4 render finished for $projectId: status=${nextStatus.id} file=${outMp4.name} (${validation.sizeBytes} bytes)")
+            validation
+        } catch (t: Throwable) {
+            val errMsg = "Final MP4 assembly failed [${t::class.java.simpleName}]: ${t.message ?: "unknown muxer error"}"
+            Log.e(TAG, errMsg, t)
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.FAILED.id,
+                    errorMessage = errMsg,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(projectId, "mp4_render", "FL-Render + FL-Cinema QC", "failed", 0f, errMsg)
+            throw IllegalStateException(errMsg, t)
+        }
     }
 
     /**
@@ -446,12 +533,14 @@ class VisionRepository(
             )
         }
 
+        Log.i(TAG, "Starting local FL-Tiny unified pipeline for projectId=$projectId (${project.totalScenes} scenes @ ${project.resolutionLabel})")
         runCatching {
             val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
             if (resPreset.requiresTrainedDit) {
                 val msg = "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
                     "Configure your Self-Hosted GPU Worker in Engine Lab or switch to 480p SD preview."
                 db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = msg, updatedAt = System.currentTimeMillis()))
+                logJob(projectId, "unified_pipeline", "FL-DiT Hardware Gate", "failed", 0f, msg)
                 throw IllegalStateException(msg)
             }
             val synthStatus = synthesizeScenes(
@@ -466,10 +555,34 @@ class VisionRepository(
                 throw IllegalStateException("Generation cancelled by user.")
             }
             if (synthStatus == ProjectStatus.FAILED) {
-                throw IllegalStateException(db.projectDao().getProject(projectId)?.errorMessage ?: "Scene synthesis failed.")
+                val latestErr = db.projectDao().getProject(projectId)?.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: db.sceneDao().getScenes(projectId).firstOrNull { !it.lastError.isNullOrBlank() }?.lastError
+                    ?: "Scene synthesis failed during FL-Tiny encoding; inspect scene cards and job logs."
+                throw IllegalStateException(latestErr)
             }
             generateVoiceAndSubtitles(projectId)
-            renderAndValidateFinalMp4(projectId)
+            val finalValidation = renderAndValidateFinalMp4(projectId)
+            if (!finalValidation.exists || !finalValidation.hasValidMp4Container) {
+                throw IllegalStateException("Final MP4 validation failed: ${finalValidation.message}")
+            }
+            finalValidation
+        }.onFailure { err ->
+            Log.e(TAG, "runUnifiedPipeline failed for $projectId: ${err.message}", err)
+            val latest = db.projectDao().getProject(projectId)
+            if (latest != null && latest.status != ProjectStatus.PAUSED.id && latest.status != ProjectStatus.CANCELLED.id) {
+                val detail = err.message?.takeIf { it.isNotBlank() }
+                    ?: latest.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: "Pipeline failure [${err::class.java.simpleName}]"
+                if (latest.status != ProjectStatus.FAILED.id || latest.errorMessage.isNullOrBlank()) {
+                    db.projectDao().upsertProject(
+                        latest.copy(
+                            status = ProjectStatus.FAILED.id,
+                            errorMessage = detail,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
         }
     }
 

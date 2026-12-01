@@ -191,6 +191,33 @@ fun ProjectSummaryCard(
                     trackColor = MaterialTheme.colorScheme.surfaceVariant
                 )
             }
+            val savedMp4 = project.finalMp4Path?.let { java.io.File(it) }?.takeIf { it.exists() && it.length() > 32L }
+            if (savedMp4 != null) {
+                Spacer(Modifier.height(8.dp))
+                val engineLabel = if (project.nativeResolution.isNotBlank()) {
+                    project.nativeResolution
+                } else {
+                    "FL-Tiny Structural Synth (${project.resolutionLabel})"
+                }
+                Text(
+                    text = "MP4 Saved: ${savedMp4.name} (${savedMp4.length() / 1024} KB) • $engineLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldReady,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("project_mp4_status_${project.id}")
+                )
+            } else if (!project.errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Error: ${project.errorMessage}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CoralError,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("project_error_summary_${project.id}")
+                )
+            }
         }
     }
 }

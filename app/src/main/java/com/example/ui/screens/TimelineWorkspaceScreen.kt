@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -234,7 +235,10 @@ fun TimelineWorkspaceScreen(
                     Card(
                         colors = CardDefaults.cardColors(containerColor = CoralError.copy(alpha = 0.12f)),
                         border = BorderStroke(1.dp, CoralError.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth().testTag("error_diagnostics_card")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics(mergeDescendants = true) {}
+                            .testTag("error_diagnostics_card")
                     ) {
                         Row(
                             modifier = Modifier.padding(10.dp),
@@ -596,9 +600,11 @@ fun TimelineWorkspaceScreen(
                         )
                     }
                     items(projectJobs, key = { it.id }) { job ->
+                        val isFailedJob = job.status == "failed" || job.status == "running_with_errors"
                         Card(
                             modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = if (isFailedJob) BorderStroke(1.dp, CoralError.copy(alpha = 0.55f)) else null
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Row(
@@ -606,10 +612,17 @@ fun TimelineWorkspaceScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text("${job.jobType.uppercase()} • ${job.computeTarget}", style = MaterialTheme.typography.labelLarge)
-                                    StudioBadge(text = job.status)
+                                    StudioBadge(
+                                        text = job.status,
+                                        accentColor = if (isFailedJob) CoralError else CyanPulse
+                                    )
                                 }
                                 Spacer(Modifier.height(4.dp))
-                                Text(job.logMessage, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = job.logMessage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isFailedJob) CoralError else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }

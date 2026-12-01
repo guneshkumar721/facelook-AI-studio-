@@ -1,10 +1,9 @@
 package com.example.data.local
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -18,7 +17,7 @@ interface ProjectDao {
     @Query("SELECT * FROM projects WHERE id = :projectId")
     suspend fun getProject(projectId: String): ProjectEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertProject(project: ProjectEntity)
 
     @Query("DELETE FROM projects WHERE id = :projectId")
@@ -33,7 +32,7 @@ interface SceneDao {
     @Query("SELECT * FROM scenes WHERE projectId = :projectId ORDER BY sceneIndex ASC")
     suspend fun getScenes(projectId: String): List<SceneEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertScenes(scenes: List<SceneEntity>)
 
     @Update
@@ -51,7 +50,7 @@ interface GenerationJobDao {
     @Query("SELECT * FROM generation_jobs WHERE projectId = :projectId ORDER BY updatedAt DESC")
     fun observeProjectJobs(projectId: String): Flow<List<GenerationJobEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertJob(job: GenerationJobEntity)
 }
 
@@ -60,7 +59,7 @@ interface ModelRegistryDao {
     @Query("SELECT * FROM model_versions ORDER BY isTrained DESC, name ASC")
     fun observeModels(): Flow<List<ModelVersionEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(models: List<ModelVersionEntity>)
 
     @Query("SELECT COUNT(*) FROM model_versions")
@@ -72,6 +71,6 @@ interface TrainingJobDao {
     @Query("SELECT * FROM training_jobs ORDER BY createdAt DESC")
     fun observeTrainingJobs(): Flow<List<TrainingJobEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTrainingJob(job: TrainingJobEntity)
 }

@@ -1,9 +1,11 @@
 package com.example.engine
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Log
 import com.example.data.local.SceneEntity
 import com.example.data.model.VoiceLanguage
 import kotlinx.coroutines.Dispatchers
@@ -155,47 +157,68 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
 
     private suspend fun tryTtsToFile(text: String, language: VoiceLanguage, outFile: File): Boolean {
         if (text.isBlank()) return false
-        return withTimeoutOrNull(8000L) {
+        val hasTtsService = runCatching {
+            context.packageManager
+                .queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0)
+                .isNotEmpty()
+        }.getOrDefault(false)
+        if (!hasTtsService) {
+            Log.i("FlVoiceEngine", "No system TTS service registered; using procedural ambient/musical audio bed.")
+            return false
+        }
+        return withTimeoutOrNull(4500L) {
             suspendCancellableCoroutine { cont ->
                 var tts: TextToSpeech? = null
-                tts = TextToSpeech(context) { status ->
-                    if (status != TextToSpeech.SUCCESS) {
-                        tts?.shutdown()
-                        if (cont.isActive) cont.resume(false)
-                        return@TextToSpeech
-                    }
-                    val locale = when (language) {
-                        VoiceLanguage.ENGLISH -> Locale.US
-                        VoiceLanguage.URDU -> Locale("ur", "PK")
-                        VoiceLanguage.HINDI -> Locale("hi", "IN")
-                    }
-                    val langSupport = tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
-                    if (langSupport == TextToSpeech.LANG_MISSING_DATA || langSupport == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts?.shutdown()
-                        if (cont.isActive) cont.resume(false)
-                        return@TextToSpeech
-                    }
-                    val utteranceId = "fl_voice_${System.currentTimeMillis()}"
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(id: String?) {}
-                        override fun onDone(id: String?) {
-                            tts?.shutdown()
-                            if (cont.isActive) cont.resume(true)
-                        }
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(id: String?) {
-                            tts?.shutdown()
+                try {
+                    tts = TextToSpeech(context) { status ->
+                        try {
+                            if (status != TextToSpeech.SUCCESS) {
+                                tts?.shutdown()
+                                if (cont.isActive) cont.resume(false)
+                                return@TextToSpeech
+                            }
+                            val locale = when (language) {
+                                VoiceLanguage.ENGLISH -> Locale.US
+                                VoiceLanguage.URDU -> Locale("ur", "PK")
+                                VoiceLanguage.HINDI -> Locale("hi", "IN")
+                            }
+                            val langSupport = tts?.setLanguage(locale) ?: TextToSpeech.LANG_NOT_SUPPORTED
+                            if (langSupport == TextToSpeech.LANG_MISSING_DATA || langSupport == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                tts?.shutdown()
+                                if (cont.isActive) cont.resume(false)
+                                return@TextToSpeech
+                            }
+                            val utteranceId = "fl_voice_${System.currentTimeMillis()}"
+                            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(id: String?) {}
+                                override fun onDone(id: String?) {
+                                    runCatching { tts?.shutdown() }
+                                    if (cont.isActive) cont.resume(true)
+                                }
+                                @Deprecated("Deprecated in Java")
+                                override fun onError(id: String?) {
+                                    runCatching { tts?.shutdown() }
+                                    if (cont.isActive) cont.resume(false)
+                                }
+                            })
+                            val params = Bundle()
+                            val res = tts?.synthesizeToFile(text, params, outFile, utteranceId)
+                            if (res != TextToSpeech.SUCCESS) {
+                                runCatching { tts?.shutdown() }
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        } catch (t: Throwable) {
+                            Log.w("FlVoiceEngine", "TTS synthesis callback failed; falling back to ambient mix", t)
+                            runCatching { tts?.shutdown() }
                             if (cont.isActive) cont.resume(false)
                         }
-                    })
-                    val params = Bundle()
-                    val res = tts?.synthesizeToFile(text, params, outFile, utteranceId)
-                    if (res != TextToSpeech.SUCCESS) {
-                        tts?.shutdown()
-                        if (cont.isActive) cont.resume(false)
                     }
+                    cont.invokeOnCancellation { runCatching { tts?.shutdown() } }
+                } catch (t: Throwable) {
+                    Log.w("FlVoiceEngine", "TTS init failed; falling back to ambient mix", t)
+                    runCatching { tts?.shutdown() }
+                    if (cont.isActive) cont.resume(false)
                 }
-                cont.invokeOnCancellation { tts?.shutdown() }
             }
         } ?: false
     }

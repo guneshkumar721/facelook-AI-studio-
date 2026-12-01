@@ -193,6 +193,17 @@ object FlCinemaEngine {
             // Fallback gracefully when running under JVM Robolectric without native MediaExtractor codecs
         }
 
+        if (!hasVideoTrack || videoDurMs == 0L) {
+            StructuralMp4Codec.inspectMp4Metadata(mp4File)?.let { info ->
+                if (!hasVideoTrack) hasVideoTrack = info.hasVideoTrack
+                if (info.width > 0) detectedW = info.width
+                if (info.height > 0) detectedH = info.height
+                if (videoDurMs == 0L && info.durationMs > 0L) videoDurMs = info.durationMs
+                if (sampleCount == 0 && info.frameCount > 0) sampleCount = info.frameCount
+                if (info.codec.isNotBlank()) codec = info.codec
+            }
+        }
+
         if (videoDurMs == 0L) {
             try {
                 val mmr = MediaMetadataRetriever()
