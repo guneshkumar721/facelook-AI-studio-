@@ -7,10 +7,15 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: facelook-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify-and-package:
     name: Verify Engine, Test Android & Upload APK Artifact
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout FaceLook Vision AI
