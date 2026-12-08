@@ -137,7 +137,11 @@ object FlCinemaEngine {
         referenceBitmap: Bitmap? = null,
         isImageToVideo: Boolean = false,
         preCapturedSamples: List<Bitmap> = emptyList(),
-        engineKind: String = "procedural_non_neural"
+        engineKind: String = "procedural_non_neural",
+        expectedDurationMs: Long = 0L,
+        requireEmbeddedAudio: Boolean = false,
+        castCount: Int = 0,
+        dialogueCount: Int = 0
     ): QualityControlReport {
         val findings = mutableListOf<String>()
         if (!mp4File.exists() || mp4File.length() < 32L) {
@@ -171,6 +175,7 @@ object FlCinemaEngine {
         var codec = "h264"
         var hasVideoTrack = false
         var hasEmbeddedAudio = false
+        var embeddedAudioDurMs = 0L
         var sampleCount = 0
 
         try {
@@ -194,6 +199,9 @@ object FlCinemaEngine {
                     extractor.unselectTrack(i)
                 } else if (mime.startsWith("audio/")) {
                     hasEmbeddedAudio = true
+                    if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                        embeddedAudioDurMs = fmt.getLong(MediaFormat.KEY_DURATION) / 1000L
+                    }
                 }
             }
             extractor.release()
@@ -201,15 +209,15 @@ object FlCinemaEngine {
             // Fallback gracefully when running under JVM Robolectric without native MediaExtractor codecs
         }
 
-        if (!hasVideoTrack || videoDurMs == 0L) {
-            StructuralMp4Codec.inspectMp4Metadata(mp4File)?.let { info ->
-                if (!hasVideoTrack) hasVideoTrack = info.hasVideoTrack
-                if (info.width > 0) detectedW = info.width
-                if (info.height > 0) detectedH = info.height
-                if (videoDurMs == 0L && info.durationMs > 0L) videoDurMs = info.durationMs
-                if (sampleCount == 0 && info.frameCount > 0) sampleCount = info.frameCount
-                if (info.codec.isNotBlank()) codec = info.codec
-            }
+        StructuralMp4Codec.inspectMp4Metadata(mp4File)?.let { info ->
+            if (!hasVideoTrack) hasVideoTrack = info.hasVideoTrack
+            if (!hasEmbeddedAudio) hasEmbeddedAudio = info.hasAudioTrack
+            if (embeddedAudioDurMs <= 0L && info.audioDurationMs > 0L) embeddedAudioDurMs = info.audioDurationMs
+            if (info.width > 0) detectedW = info.width
+            if (info.height > 0) detectedH = info.height
+            if (videoDurMs == 0L && info.durationMs > 0L) videoDurMs = info.durationMs
+            if (sampleCount == 0 && info.frameCount > 0) sampleCount = info.frameCount
+            if (info.codec.isNotBlank()) codec = info.codec
         }
 
         if (videoDurMs == 0L) {
@@ -217,42 +225,74 @@ object FlCinemaEngine {
                 val mmr = MediaMetadataRetriever()
                 mmr.setDataSource(mp4File.absolutePath)
                 mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.let { videoDurMs = it }
+                if (!hasEmbeddedAudio) {
+                    hasEmbeddedAudio = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO).equals("yes", true)
+                }
                 mmr.release()
             } catch (_: Throwable) {
             }
         }
 
-        val audioReady = hasEmbeddedAudio || (audioWavFile != null && audioWavFile.exists() && audioWavFile.length() > 44L)
-        val audioDurMs = if (audioWavFile != null && audioWavFile.exists() && audioWavFile.length() > 44L) {
-            ((audioWavFile.length() - 44L) / 32L) // 16kHz * 2 bytes/sample = 32 bytes/ms
+        val audioReady = if (requireEmbeddedAudio) {
+            hasEmbeddedAudio
         } else {
-            videoDurMs
+            hasEmbeddedAudio || (audioWavFile != null && audioWavFile.exists() && audioWavFile.length() > 44L)
+        }
+        val audioDurMs = when {
+            embeddedAudioDurMs > 0L -> embeddedAudioDurMs
+            audioWavFile != null && audioWavFile.exists() && audioWavFile.length() > 44L ->
+                ((audioWavFile.length() - 44L) / 32L)
+            else -> videoDurMs
         }
         val syncDeltaMs = if (videoDurMs > 0L && audioReady) abs(videoDurMs - audioDurMs).toFloat() else 0f
+
+        var durationValid = true
+        if (expectedDurationMs > 0L && videoDurMs > 0L) {
+            val durDiff = abs(videoDurMs - expectedDurationMs)
+            val tolerance = maxOf(1500L, expectedDurationMs / 20L)
+            if (durDiff > tolerance) {
+                durationValid = false
+                findings.add(
+                    "Duration mismatch: MP4 is ${videoDurMs / 1000f}s vs expected ${expectedDurationMs / 1000f}s (delta ${durDiff}ms)."
+                )
+            }
+        }
 
         val isUpscaled = !isNativeSynthesis
         if (isUpscaled) {
             findings.add(
-                "Honest Resolution Notice: Exported ${detectedW}x${detectedH} @ ${detectedFps.toInt()} FPS via $nativeModelRes (not native neural HD/4K)."
+                "Honest Resolution Notice: Exported ${detectedW}x${detectedH} @ ${detectedFps.toInt()} FPS via $nativeModelRes (not native neural HD/4K photorealistic diffusion)."
             )
+        }
+        if (castCount > 0 || dialogueCount > 0) {
+            findings.add("AI Director Cast: $castCount characters | Spoken dialogue turns: $dialogueCount.")
         }
         if (!hasAtoms) {
             findings.add("Missing valid ISO-BMFF container atoms (ftyp/moov).")
         }
-        if (audioWavFile != null && audioWavFile.exists() && !hasEmbeddedAudio) {
+        if (requireEmbeddedAudio && !hasEmbeddedAudio) {
+            findings.add("Missing embedded audio track inside final MP4 container.")
+        } else if (hasEmbeddedAudio) {
+            findings.add("Verified embedded audio track inside MP4 container (sync delta ${syncDeltaMs.toInt()} ms).")
+        } else if (audioWavFile != null && audioWavFile.exists()) {
             findings.add("Synchronized WAV mix generated alongside MP4 (${audioWavFile.name}).")
         }
 
-        // Real frame-difference & anti-zoom-only verification
+        // Real frame-difference, non-placeholder & anti-zoom-only verification
         val extracted = I2vMotionValidator.extractFramesFromMp4(mp4File, maxSamples = 10)
-        val motionMetrics: I2vMotionValidator.FrameMotionMetrics? = try {
+        val motionMetrics: I2vMotionValidator.FrameMotionMetrics?
+        val storyAudit: I2vMotionValidator.StoryVisualAudit?
+        try {
             val framesForAnalysis = if (extracted.size >= 2) extracted else preCapturedSamples
-            if (framesForAnalysis.size >= 2 || isImageToVideo) {
+            motionMetrics = if (framesForAnalysis.size >= 2 || isImageToVideo) {
                 I2vMotionValidator.analyzeFrameSequence(
                     sampledFrames = framesForAnalysis,
                     referenceBitmap = referenceBitmap,
                     isImageToVideo = isImageToVideo
                 )
+            } else null
+            storyAudit = if (!isImageToVideo && framesForAnalysis.isNotEmpty()) {
+                I2vMotionValidator.inspectStoryVisualContent(framesForAnalysis)
             } else null
         } finally {
             extracted.forEach { it.recycle() }
@@ -272,14 +312,23 @@ object FlCinemaEngine {
             findings.add("Unable to verify pixel-level Image-to-Video motion frames.")
         }
 
+        var visualStructureValid = true
+        if (storyAudit != null) {
+            findings.add(storyAudit.finding)
+            if (!storyAudit.passed) {
+                visualStructureValid = false
+            }
+        }
+
         if (findings.isEmpty()) {
             findings.add("Pre-export QC checks passed cleanly.")
         }
 
         val durSec = if (videoDurMs > 0L) videoDurMs / 1000f else 0f
         val containerValid = hasAtoms && (hasVideoTrack || mp4File.length() > 128L)
+        val audioGateOk = !requireEmbeddedAudio || hasEmbeddedAudio
         return QualityControlReport(
-            passed = containerValid && motionValid,
+            passed = containerValid && motionValid && visualStructureValid && durationValid && audioGateOk,
             codec = codec,
             width = detectedW,
             height = detectedH,

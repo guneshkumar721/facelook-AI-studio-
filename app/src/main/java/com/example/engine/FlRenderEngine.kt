@@ -61,7 +61,11 @@ class FlRenderEngine(private val context: Context) {
         colorGradeId: String = "teal_orange",
         prevSceneTailBitmap: Bitmap? = null,
         onTailFrameReady: ((Bitmap) -> Unit)? = null,
-        onVerificationSamplesReady: ((List<Bitmap>) -> Unit)? = null
+        onVerificationSamplesReady: ((List<Bitmap>) -> Unit)? = null,
+        cast: List<FlDirectorEngine.CastMember>? = null,
+        sceneDirection: FlDirectorEngine.SceneDirection? = null,
+        speechEnvelope: FloatArray? = null,
+        sceneStartOffsetSec: Float = 0f
     ): File = withContext(Dispatchers.Default) {
         outputClipFile.parentFile?.mkdirs()
         if (outputClipFile.exists()) outputClipFile.delete()
@@ -73,13 +77,18 @@ class FlRenderEngine(private val context: Context) {
                 ?: throw IllegalStateException("Failed to load reference image for Image-to-Video synthesis: $uriStr")
         }
         val analyzedScene = refBitmap?.let { FlImageMotionEngine.analyzeReference(it, scene.visualPrompt) }
+        val (resolvedCast, resolvedDirection) = if (cast != null && sceneDirection != null) {
+            cast to sceneDirection
+        } else {
+            FlDirectorEngine.fallbackDirectionForScene(scene, visualStyle)
+        }
         val collectedSamples = mutableListOf<Bitmap>()
         var latestTailBitmap: Bitmap? = null
         val errors = mutableListOf<String>()
 
         Log.i(
             TAG,
-            "FL-Tiny ${if (analyzedScene != null) "I2V Spatio-Temporal" else "structural"} synth starting scene ${scene.sceneIndex + 1} (${scene.id}) " +
+            "FL-Tiny ${if (analyzedScene != null) "I2V Spatio-Temporal" else "2.5D Character Cinema"} synth starting scene ${scene.sceneIndex + 1} (${scene.id}) " +
                 "target=${width}x${height}@${safeFps}fps dur=${scene.durationSec}s"
         )
 
@@ -94,6 +103,10 @@ class FlRenderEngine(private val context: Context) {
                 referenceBitmap = refBitmap,
                 analyzedScene = analyzedScene,
                 prevTailBitmap = prevSceneTailBitmap,
+                cast = resolvedCast,
+                direction = resolvedDirection,
+                speechEnvelope = speechEnvelope,
+                sceneStartOffsetSec = sceneStartOffsetSec,
                 collectedSamples = collectedSamples,
                 onTailCaptured = { tail ->
                     latestTailBitmap?.recycle()
@@ -123,6 +136,10 @@ class FlRenderEngine(private val context: Context) {
                     referenceBitmap = refBitmap,
                     analyzedScene = analyzedScene,
                     prevTailBitmap = prevSceneTailBitmap,
+                    cast = resolvedCast,
+                    direction = resolvedDirection,
+                    speechEnvelope = speechEnvelope,
+                    sceneStartOffsetSec = sceneStartOffsetSec,
                     collectedSamples = collectedSamples,
                     onTailCaptured = { tail ->
                         latestTailBitmap?.recycle()
@@ -176,6 +193,7 @@ class FlRenderEngine(private val context: Context) {
         sceneClipFiles: List<File>,
         outputMp4File: File,
         fps: Int = 24,
+        audioWavFile: File? = null,
         onProgress: (Float) -> Unit = {}
     ): ExportValidationResult = withContext(Dispatchers.IO) {
         outputMp4File.parentFile?.mkdirs()
@@ -188,32 +206,65 @@ class FlRenderEngine(private val context: Context) {
             }
         }
 
-        Log.i(TAG, "Assembling ${sceneClipFiles.size} scene clips into ${outputMp4File.name}")
+        val hasWavAudio = audioWavFile != null && audioWavFile.exists() && audioWavFile.length() > 44L
+        val videoTarget = if (hasWavAudio) {
+            File(outputMp4File.parentFile, "${outputMp4File.nameWithoutExtension}_video_only.mp4")
+        } else {
+            outputMp4File
+        }
+        if (videoTarget.exists()) videoTarget.delete()
+
+        Log.i(TAG, "Assembling ${sceneClipFiles.size} scene clips into ${outputMp4File.name} (hasWavAudio=$hasWavAudio)")
 
         if (sceneClipFiles.size == 1) {
-            sceneClipFiles.first().copyTo(outputMp4File, overwrite = true)
-            onProgress(1f)
-            return@withContext validateMp4(outputMp4File)
+            sceneClipFiles.first().copyTo(videoTarget, overwrite = true)
+            onProgress(if (hasWavAudio) 0.8f else 1f)
+        } else {
+            var mediaMuxerError: Throwable? = null
+            val muxedViaAndroid = try {
+                assembleViaMediaMuxer(sceneClipFiles, videoTarget, fps) { p ->
+                    onProgress(if (hasWavAudio) p * 0.8f else p)
+                }
+            } catch (t: Throwable) {
+                mediaMuxerError = t
+                Log.w(TAG, "Android MediaMuxer assembly failed (${t::class.java.simpleName}: ${t.message}); trying StructuralMp4Codec concat", t)
+                false
+            }
+
+            if (!muxedViaAndroid) {
+                if (videoTarget.exists()) videoTarget.delete()
+                val fallbackOk = StructuralMp4Codec.concatenateMp4s(sceneClipFiles, videoTarget)
+                if (!fallbackOk) {
+                    val reason = mediaMuxerError?.let { "${it::class.java.simpleName}: ${it.message}" }
+                        ?: "incompatible clip containers"
+                    val msg = "Final MP4 assembly failed across MediaMuxer and structural fallback ($reason)."
+                    Log.e(TAG, msg)
+                    throw IllegalStateException(msg, mediaMuxerError)
+                }
+                onProgress(if (hasWavAudio) 0.8f else 1f)
+            }
         }
 
-        var mediaMuxerError: Throwable? = null
-        val muxedViaAndroid = try {
-            assembleViaMediaMuxer(sceneClipFiles, outputMp4File, fps, onProgress)
-        } catch (t: Throwable) {
-            mediaMuxerError = t
-            Log.w(TAG, "Android MediaMuxer assembly failed (${t::class.java.simpleName}: ${t.message}); trying StructuralMp4Codec concat", t)
-            false
-        }
-
-        if (!muxedViaAndroid) {
-            if (outputMp4File.exists()) outputMp4File.delete()
-            val fallbackOk = StructuralMp4Codec.concatenateMp4s(sceneClipFiles, outputMp4File)
-            if (!fallbackOk) {
-                val reason = mediaMuxerError?.let { "${it::class.java.simpleName}: ${it.message}" }
-                    ?: "incompatible clip containers"
-                val msg = "Final MP4 assembly failed across MediaMuxer and structural fallback ($reason)."
-                Log.e(TAG, msg)
-                throw IllegalStateException(msg, mediaMuxerError)
+        if (audioWavFile != null && hasWavAudio) {
+            try {
+                val aacMuxOk = try {
+                    muxVideoAndWavAudioAndroid(videoTarget, audioWavFile, outputMp4File)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Android MediaCodec AAC mux failed (${t::class.java.simpleName}: ${t.message}); trying StructuralMp4Codec PCM mux", t)
+                    false
+                }
+                if (!aacMuxOk) {
+                    if (outputMp4File.exists()) outputMp4File.delete()
+                    val structOk = StructuralMp4Codec.addPcmAudioTrackToMp4(videoTarget, audioWavFile, outputMp4File)
+                    if (!structOk) {
+                        Log.w(TAG, "Structural PCM audio mux returned false; keeping video-only MP4.")
+                        videoTarget.copyTo(outputMp4File, overwrite = true)
+                    }
+                }
+            } finally {
+                if (videoTarget != outputMp4File && videoTarget.exists()) {
+                    videoTarget.delete()
+                }
             }
             onProgress(1f)
         }
@@ -225,6 +276,149 @@ class FlRenderEngine(private val context: Context) {
             Log.i(TAG, "Final MP4 validated: ${result.message}")
         }
         result
+    }
+
+    private fun muxVideoAndWavAudioAndroid(
+        videoOnlyMp4: File,
+        wavFile: File,
+        outputMp4: File
+    ): Boolean {
+        val wavBytes = wavFile.readBytes()
+        if (wavBytes.size <= 44) return false
+        val header = java.nio.ByteBuffer.wrap(wavBytes, 0, 44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        if (String(wavBytes, 0, 4, Charsets.US_ASCII) != "RIFF") return false
+        val channels = (header.getShort(22).toInt() and 0xFFFF).coerceAtLeast(1)
+        val sampleRate = header.getInt(24).coerceAtLeast(8000)
+        val pcmStart = 44
+        val pcmLen = wavBytes.size - pcmStart
+
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var aacCodec: MediaCodec? = null
+        var muxerStarted = false
+
+        try {
+            extractor.setDataSource(videoOnlyMp4.absolutePath)
+            var srcVideoTrack = -1
+            var videoFormat: MediaFormat? = null
+            for (t in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(t)
+                if ((fmt.getString(MediaFormat.KEY_MIME) ?: "").startsWith("video/")) {
+                    srcVideoTrack = t
+                    videoFormat = fmt
+                    break
+                }
+            }
+            if (srcVideoTrack < 0 || videoFormat == null) return false
+
+            val audioFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+            }
+            aacCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            aacCodec.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aacCodec.start()
+
+            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val outVideoTrack = muxer.addTrack(videoFormat)
+            var outAudioTrack = -1
+
+            // Wait for AAC encoder output format before starting muxer
+            val audioSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
+            val encInfo = MediaCodec.BufferInfo()
+            var offset = pcmStart
+            var totalSamplesProcessed = 0L
+            val bytesPerFrame = channels * 2
+            var inputDone = false
+            var outputDone = false
+            var actualAudioFormat: MediaFormat? = null
+            var pollRetries = 0
+
+            while (!outputDone && pollRetries < 1500) {
+                if (!inputDone) {
+                    val inIdx = aacCodec.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = aacCodec.getInputBuffer(inIdx)
+                        val chunk = minOf(inBuf?.remaining() ?: 4096, wavBytes.size - offset).let { it - (it % bytesPerFrame) }
+                        if (chunk > 0 && inBuf != null) {
+                            inBuf.clear()
+                            inBuf.put(wavBytes, offset, chunk)
+                            val ptsUs = (totalSamplesProcessed * 1_000_000L) / sampleRate.toLong()
+                            aacCodec.queueInputBuffer(inIdx, 0, chunk, ptsUs, 0)
+                            offset += chunk
+                            totalSamplesProcessed += (chunk / bytesPerFrame)
+                        } else {
+                            val ptsUs = (totalSamplesProcessed * 1_000_000L) / sampleRate.toLong()
+                            aacCodec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        }
+                    }
+                }
+
+                val outIdx = aacCodec.dequeueOutputBuffer(encInfo, 5_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        actualAudioFormat = aacCodec.outputFormat
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) pollRetries++
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = aacCodec.getOutputBuffer(outIdx)
+                        if (outBuf != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            val copy = ByteArray(encInfo.size)
+                            outBuf.position(encInfo.offset)
+                            outBuf.get(copy, 0, encInfo.size)
+                            val infoCopy = MediaCodec.BufferInfo().apply {
+                                set(0, copy.size, encInfo.presentationTimeUs, encInfo.flags)
+                            }
+                            audioSamples.add(copy to infoCopy)
+                        }
+                        aacCodec.releaseOutputBuffer(outIdx, false)
+                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (actualAudioFormat == null || audioSamples.isEmpty() || pcmLen <= 0) return false
+            outAudioTrack = muxer.addTrack(actualAudioFormat)
+            muxer.start()
+            muxerStarted = true
+
+            // Write video track samples
+            extractor.selectTrack(srcVideoTrack)
+            val vBuf = ByteBuffer.allocateDirect(512 * 1024)
+            val vInfo = MediaCodec.BufferInfo()
+            while (true) {
+                vBuf.clear()
+                val sz = extractor.readSampleData(vBuf, 0)
+                if (sz < 0) break
+                vInfo.offset = 0
+                vInfo.size = sz
+                vInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                @Suppress("DEPRECATION")
+                vInfo.flags = extractor.sampleFlags
+                muxer.writeSampleData(outVideoTrack, vBuf, vInfo)
+                extractor.advance()
+            }
+
+            // Write encoded AAC samples
+            for ((bytes, info) in audioSamples) {
+                muxer.writeSampleData(outAudioTrack, ByteBuffer.wrap(bytes), info)
+            }
+            return outputMp4.exists() && outputMp4.length() > 64L && hasIsoBmffAtoms(outputMp4)
+        } finally {
+            runCatching { extractor.release() }
+            runCatching { aacCodec?.stop() }
+            runCatching { aacCodec?.release() }
+            if (muxer != null) {
+                if (muxerStarted) runCatching { muxer.stop() }
+                runCatching { muxer.release() }
+            }
+        }
     }
 
     private fun assembleViaMediaMuxer(
@@ -391,6 +585,10 @@ class FlRenderEngine(private val context: Context) {
         referenceBitmap: Bitmap?,
         analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
         prevTailBitmap: Bitmap?,
+        cast: List<FlDirectorEngine.CastMember>,
+        direction: FlDirectorEngine.SceneDirection,
+        speechEnvelope: FloatArray?,
+        sceneStartOffsetSec: Float,
         collectedSamples: MutableList<Bitmap>,
         onTailCaptured: (Bitmap) -> Unit,
         outFile: File,
@@ -404,39 +602,7 @@ class FlRenderEngine(private val context: Context) {
 
         val resCandidates = buildResolutionCandidates(width, height)
 
-        // Tier 1: Surface input across ordered encoders and safe 16-aligned <=480p dimensions
-        for (codecName in candidates) {
-            for ((candW, candH) in resCandidates) {
-                try {
-                    encodeFramesSurface(
-                        codecName = codecName,
-                        scene = scene,
-                        width = candW,
-                        height = candH,
-                        fps = fps,
-                        visualStyle = visualStyle,
-                        colorGrade = colorGrade,
-                        referenceBitmap = referenceBitmap,
-                        analyzedScene = analyzedScene,
-                        prevTailBitmap = prevTailBitmap,
-                        collectedSamples = collectedSamples,
-                        onTailCaptured = onTailCaptured,
-                        outFile = outFile
-                    )
-                    if (outFile.exists() && outFile.length() > 32L && hasIsoBmffAtoms(outFile)) {
-                        return true
-                    }
-                    errors.add("Surface($codecName ${candW}x$candH) produced invalid file")
-                } catch (t: Throwable) {
-                    val msg = "${t::class.java.simpleName}: ${t.message ?: "no detail"}"
-                    errors.add("Surface($codecName ${candW}x$candH): $msg")
-                    Log.w(TAG, "Surface encode attempt failed ($codecName ${candW}x$candH): $msg")
-                    if (outFile.exists()) outFile.delete()
-                }
-            }
-        }
-
-        // Tier 2: ByteBuffer YUV420 input (avoids Surface.lockCanvas issues on emulators/chipsets)
+        // Tier 1: ByteBuffer YUV420 input FIRST for exact deterministic presentation timestamps (avoids Surface wall-clock compression)
         for (codecName in candidates) {
             val yuvFormat = findSupportedYuvColorFormat(codecName) ?: continue
             for ((candW, candH) in resCandidates) {
@@ -453,6 +619,10 @@ class FlRenderEngine(private val context: Context) {
                         referenceBitmap = referenceBitmap,
                         analyzedScene = analyzedScene,
                         prevTailBitmap = prevTailBitmap,
+                        cast = cast,
+                        direction = direction,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffsetSec,
                         collectedSamples = collectedSamples,
                         onTailCaptured = onTailCaptured,
                         outFile = outFile
@@ -470,8 +640,46 @@ class FlRenderEngine(private val context: Context) {
             }
         }
 
+        // Tier 2: Surface input with explicit deterministic PTS rewrite in drainEncoder
+        for (codecName in candidates) {
+            for ((candW, candH) in resCandidates) {
+                try {
+                    encodeFramesSurface(
+                        codecName = codecName,
+                        scene = scene,
+                        width = candW,
+                        height = candH,
+                        fps = fps,
+                        visualStyle = visualStyle,
+                        colorGrade = colorGrade,
+                        referenceBitmap = referenceBitmap,
+                        analyzedScene = analyzedScene,
+                        prevTailBitmap = prevSceneTailBitmapOrNull(prevTailBitmap),
+                        cast = cast,
+                        direction = direction,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffsetSec,
+                        collectedSamples = collectedSamples,
+                        onTailCaptured = onTailCaptured,
+                        outFile = outFile
+                    )
+                    if (outFile.exists() && outFile.length() > 32L && hasIsoBmffAtoms(outFile)) {
+                        return true
+                    }
+                    errors.add("Surface($codecName ${candW}x$candH) produced invalid file")
+                } catch (t: Throwable) {
+                    val msg = "${t::class.java.simpleName}: ${t.message ?: "no detail"}"
+                    errors.add("Surface($codecName ${candW}x$candH): $msg")
+                    Log.w(TAG, "Surface encode attempt failed ($codecName ${candW}x$candH): $msg")
+                    if (outFile.exists()) outFile.delete()
+                }
+            }
+        }
+
         return false
     }
+
+    private fun prevSceneTailBitmapOrNull(bmp: Bitmap?): Bitmap? = bmp
 
     private fun tryStructuralFallback(
         scene: SceneEntity,
@@ -483,6 +691,10 @@ class FlRenderEngine(private val context: Context) {
         referenceBitmap: Bitmap?,
         analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
         prevTailBitmap: Bitmap?,
+        cast: List<FlDirectorEngine.CastMember>,
+        direction: FlDirectorEngine.SceneDirection,
+        speechEnvelope: FloatArray?,
+        sceneStartOffsetSec: Float,
         collectedSamples: MutableList<Bitmap>,
         onTailCaptured: (Bitmap) -> Unit,
         outFile: File
@@ -524,7 +736,11 @@ class FlRenderEngine(private val context: Context) {
                     analyzedScene = analyzedScene,
                     prevTailBitmap = prevTailBitmap,
                     workBuffer = workBuffer,
-                    pixelScratch = scratch
+                    pixelScratch = scratch,
+                    cast = cast,
+                    direction = direction,
+                    speechEnvelope = speechEnvelope,
+                    sceneStartOffsetSec = sceneStartOffsetSec
                 )
                 val shouldSample = (frameIdx % sampleStep == 0 && collectedSamples.size < 6) || frameIdx == totalFrames - 1
                 if (shouldSample) {
@@ -543,7 +759,11 @@ class FlRenderEngine(private val context: Context) {
                         prevTailBitmap = prevTailBitmap,
                         workBuffer = workBuffer,
                         pixelScratch = scratch,
-                        targetBitmap = mirrorBmp
+                        targetBitmap = mirrorBmp,
+                        cast = cast,
+                        direction = direction,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffsetSec
                     )
                     if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
                         collectedSamples.add(I2vMotionValidator.downscaleSample(mirrorBmp))
@@ -569,7 +789,6 @@ class FlRenderEngine(private val context: Context) {
                 if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) continue
                 if (isSoftwareCodec(info)) sw.add(info.name) else hw.add(info.name)
             }
-            // Prefer software AOSP encoders right after hardware AVC, ensuring c2.android/OMX.google are tried cleanly
             hw + sw
         } catch (_: Throwable) {
             emptyList()
@@ -635,12 +854,17 @@ class FlRenderEngine(private val context: Context) {
         referenceBitmap: Bitmap?,
         analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
         prevTailBitmap: Bitmap?,
+        cast: List<FlDirectorEngine.CastMember>,
+        direction: FlDirectorEngine.SceneDirection,
+        speechEnvelope: FloatArray?,
+        sceneStartOffsetSec: Float,
         collectedSamples: MutableList<Bitmap>,
         onTailCaptured: (Bitmap) -> Unit,
         outFile: File
     ) {
         val totalFrames = (scene.durationSec.coerceIn(2, 20) * fps).coerceAtLeast(12)
         val bitrate = (width * height * 4).coerceIn(300_000, 2_500_000)
+        val frameDurationUs = 1_000_000L / fps.toLong()
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -654,6 +878,7 @@ class FlRenderEngine(private val context: Context) {
         var muxer: MediaMuxer? = null
         var trackIndex = -1
         var muxerStarted = false
+        var writtenSamples = 0
         val bufferInfo = MediaCodec.BufferInfo()
         val palette = styleColors(visualStyle, scene.continuityAnchor)
         val motion = CameraMotionPreset.fromId(scene.cameraMotion)
@@ -687,7 +912,11 @@ class FlRenderEngine(private val context: Context) {
                         analyzedScene = analyzedScene,
                         prevTailBitmap = prevTailBitmap,
                         workBuffer = workBuffer,
-                        pixelScratch = scratch
+                        pixelScratch = scratch,
+                        cast = cast,
+                        direction = direction,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffsetSec
                     )
                 } finally {
                     inputSurface.unlockCanvasAndPost(canvas)
@@ -710,7 +939,11 @@ class FlRenderEngine(private val context: Context) {
                         prevTailBitmap = prevTailBitmap,
                         workBuffer = workBuffer,
                         pixelScratch = scratch,
-                        targetBitmap = sampleBmp
+                        targetBitmap = sampleBmp,
+                        cast = cast,
+                        direction = direction,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffsetSec
                     )
                     if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
                         collectedSamples.add(I2vMotionValidator.downscaleSample(sampleBmp))
@@ -720,11 +953,13 @@ class FlRenderEngine(private val context: Context) {
                     }
                 }
 
-                drainEncoder(
+                writtenSamples = drainEncoder(
                     codec = codec,
                     muxer = muxer,
                     bufferInfo = bufferInfo,
                     endOfStream = false,
+                    frameDurationUs = frameDurationUs,
+                    initialSampleCount = writtenSamples,
                     trackIndexRef = { idx ->
                         if (idx >= 0) {
                             trackIndex = idx
@@ -742,6 +977,8 @@ class FlRenderEngine(private val context: Context) {
                 muxer = muxer,
                 bufferInfo = bufferInfo,
                 endOfStream = true,
+                frameDurationUs = frameDurationUs,
+                initialSampleCount = writtenSamples,
                 trackIndexRef = { idx ->
                     if (idx >= 0) {
                         trackIndex = idx
@@ -793,6 +1030,10 @@ class FlRenderEngine(private val context: Context) {
         referenceBitmap: Bitmap?,
         analyzedScene: FlImageMotionEngine.AnalyzedReferenceScene?,
         prevTailBitmap: Bitmap?,
+        cast: List<FlDirectorEngine.CastMember>,
+        direction: FlDirectorEngine.SceneDirection,
+        speechEnvelope: FloatArray?,
+        sceneStartOffsetSec: Float,
         collectedSamples: MutableList<Bitmap>,
         onTailCaptured: (Bitmap) -> Unit,
         outFile: File
@@ -812,6 +1053,7 @@ class FlRenderEngine(private val context: Context) {
         var muxer: MediaMuxer? = null
         var trackIndex = -1
         var muxerStarted = false
+        var writtenSamples = 0
         val bufferInfo = MediaCodec.BufferInfo()
         val palette = styleColors(visualStyle, scene.continuityAnchor)
         val motion = CameraMotionPreset.fromId(scene.cameraMotion)
@@ -847,7 +1089,11 @@ class FlRenderEngine(private val context: Context) {
                     prevTailBitmap = prevTailBitmap,
                     workBuffer = workBuffer,
                     pixelScratch = scratch,
-                    targetBitmap = bitmap
+                    targetBitmap = bitmap,
+                    cast = cast,
+                    direction = direction,
+                    speechEnvelope = speechEnvelope,
+                    sceneStartOffsetSec = sceneStartOffsetSec
                 )
                 if (frameIdx % sampleStep == 0 && collectedSamples.size < 6) {
                     collectedSamples.add(I2vMotionValidator.downscaleSample(bitmap))
@@ -868,11 +1114,13 @@ class FlRenderEngine(private val context: Context) {
                     codec.queueInputBuffer(inIndex, 0, yuvBuffer.size, frameIdx * frameDurationUs, 0)
                 }
 
-                drainEncoder(
+                writtenSamples = drainEncoder(
                     codec = codec,
                     muxer = muxer,
                     bufferInfo = bufferInfo,
                     endOfStream = false,
+                    frameDurationUs = frameDurationUs,
+                    initialSampleCount = writtenSamples,
                     trackIndexRef = { idx ->
                         if (idx >= 0) {
                             trackIndex = idx
@@ -899,6 +1147,8 @@ class FlRenderEngine(private val context: Context) {
                 muxer = muxer,
                 bufferInfo = bufferInfo,
                 endOfStream = true,
+                frameDurationUs = frameDurationUs,
+                initialSampleCount = writtenSamples,
                 trackIndexRef = { idx ->
                     if (idx >= 0) {
                         trackIndex = idx
@@ -978,9 +1228,12 @@ class FlRenderEngine(private val context: Context) {
         muxer: MediaMuxer,
         bufferInfo: MediaCodec.BufferInfo,
         endOfStream: Boolean,
+        frameDurationUs: Long = 0L,
+        initialSampleCount: Int = 0,
         trackIndexRef: (Int) -> Int,
         muxerStarted: () -> Boolean
-    ) {
+    ): Int {
+        var sampleIdx = initialSampleCount
         val timeoutUs = if (endOfStream) 10_000L else 0L
         var tryAgainCount = 0
         while (true) {
@@ -1005,9 +1258,13 @@ class FlRenderEngine(private val context: Context) {
                     val encodedData = codec.getOutputBuffer(outIndex)
                     if (encodedData != null && bufferInfo.size > 0 && muxerStarted()) {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            if (frameDurationUs > 0L) {
+                                bufferInfo.presentationTimeUs = sampleIdx.toLong() * frameDurationUs
+                            }
                             encodedData.position(bufferInfo.offset)
                             encodedData.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(trackIndexRef(-1), encodedData, bufferInfo)
+                            sampleIdx++
                         }
                     }
                     codec.releaseOutputBuffer(outIndex, false)
@@ -1015,6 +1272,7 @@ class FlRenderEngine(private val context: Context) {
                 }
             }
         }
+        return sampleIdx
     }
 
     private fun drawSyntheticFrame(
@@ -1032,99 +1290,71 @@ class FlRenderEngine(private val context: Context) {
         prevTailBitmap: Bitmap? = null,
         workBuffer: Bitmap? = null,
         pixelScratch: IntArray? = null,
-        targetBitmap: Bitmap? = null
+        targetBitmap: Bitmap? = null,
+        cast: List<FlDirectorEngine.CastMember>? = null,
+        direction: FlDirectorEngine.SceneDirection? = null,
+        speechEnvelope: FloatArray? = null,
+        sceneStartOffsetSec: Float = 0f
     ) {
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, w, h,
-                palette[0], palette[1], Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
-
         val gradeFilter = colorGradeFilter(colorGrade)
-        if (analyzedScene != null) {
-            // Genuine multi-layer spatio-temporal procedural animation (never Ken Burns zoom/pan-only)
-            FlImageMotionEngine.renderAnimatedFrame(
-                canvas = canvas,
-                outWidth = w,
-                outHeight = h,
-                analyzed = analyzedScene,
-                sceneProgress = progress,
-                globalSceneIndex = scene.sceneIndex,
-                motionPreset = motion,
-                colorGrade = colorGrade,
-                colorFilter = gradeFilter,
-                transitionIn = scene.transitionIn,
-                prevTailBitmap = prevTailBitmap,
-                frameBufferBitmap = workBuffer,
-                pixelScratch = pixelScratch,
-                targetBitmap = targetBitmap
-            )
-        } else if (refBitmap != null) {
-            val analyzed = FlImageMotionEngine.analyzeReference(refBitmap, scene.visualPrompt)
-            FlImageMotionEngine.renderAnimatedFrame(
-                canvas = canvas,
-                outWidth = w,
-                outHeight = h,
-                analyzed = analyzed,
-                sceneProgress = progress,
-                globalSceneIndex = scene.sceneIndex,
-                motionPreset = motion,
-                colorGrade = colorGrade,
-                colorFilter = gradeFilter,
-                transitionIn = scene.transitionIn,
-                prevTailBitmap = prevTailBitmap,
-                frameBufferBitmap = workBuffer,
-                pixelScratch = pixelScratch,
-                targetBitmap = targetBitmap
-            )
-        } else {
-            val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { colorFilter = gradeFilter }
-            for (i in 0 until 5) {
-                val phase = progress * Math.PI * 2 + i * 1.1
-                val cx = w * (0.2f + 0.15f * i) + cos(phase).toFloat() * (w * 0.06f)
-                val cy = h * 0.45f + sin(phase).toFloat() * (h * 0.12f)
-                val r = minOf(w, h) * (0.14f + 0.03f * i)
-                glowPaint.color = palette[2]
-                glowPaint.alpha = 55 + i * 15
-                canvas.drawCircle(cx, cy, r, glowPaint)
+        if (analyzedScene != null || refBitmap != null) {
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = LinearGradient(
+                    0f, 0f, w, h,
+                    palette[0], palette[1], Shader.TileMode.CLAMP
+                )
             }
-        }
+            canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-        val vignetteStrength = if (motion == CameraMotionPreset.DEPTH_OF_FIELD) 125 else 72
-        val vigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = RadialGradient(
-                w / 2f, h / 2f, maxOf(w, h) * 0.65f,
-                intArrayOf(Color.TRANSPARENT, Color.argb(vignetteStrength, 4, 6, 12)),
-                floatArrayOf(0.55f, 1.0f),
-                Shader.TileMode.CLAMP
+            val resolvedAnalyzed = analyzedScene ?: FlImageMotionEngine.analyzeReference(refBitmap!!, scene.visualPrompt)
+            FlImageMotionEngine.renderAnimatedFrame(
+                canvas = canvas,
+                outWidth = w,
+                outHeight = h,
+                analyzed = resolvedAnalyzed,
+                sceneProgress = progress,
+                globalSceneIndex = scene.sceneIndex,
+                motionPreset = motion,
+                colorGrade = colorGrade,
+                colorFilter = gradeFilter,
+                transitionIn = scene.transitionIn,
+                prevTailBitmap = prevTailBitmap,
+                frameBufferBitmap = workBuffer,
+                pixelScratch = pixelScratch,
+                targetBitmap = targetBitmap
+            )
+
+            val vignetteStrength = if (motion == CameraMotionPreset.DEPTH_OF_FIELD) 125 else 72
+            val vigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = RadialGradient(
+                    w / 2f, h / 2f, maxOf(w, h) * 0.65f,
+                    intArrayOf(Color.TRANSPARENT, Color.argb(vignetteStrength, 4, 6, 12)),
+                    floatArrayOf(0.55f, 1.0f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            canvas.drawRect(0f, 0f, w, h, vigPaint)
+        } else {
+            val (effCast, effDir) = if (cast != null && direction != null) {
+                cast to direction
+            } else {
+                FlDirectorEngine.fallbackDirectionForScene(scene, "")
+            }
+            FlCharacterStageRenderer.renderSceneFrame(
+                canvas = canvas,
+                w = w,
+                h = h,
+                progress = progress,
+                sceneIndex = scene.sceneIndex,
+                cast = effCast,
+                direction = effDir,
+                motionPreset = motion,
+                colorGrade = colorGrade,
+                colorFilter = gradeFilter,
+                speechEnvelope = speechEnvelope,
+                sceneStartOffsetSec = sceneStartOffsetSec
             )
         }
-        canvas.drawRect(0f, 0f, w, h, vigPaint)
-
-        val barH = maxOf(22f, h * 0.14f)
-        val scrimPaint = Paint().apply {
-            color = Color.argb(130, 7, 10, 20)
-        }
-        canvas.drawRoundRect(RectF(w * 0.02f, h - barH - 4f, w * 0.98f, h - 4f), 8f, 8f, scrimPaint)
-
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = (h * 0.040f).coerceIn(8f, 24f)
-            isFakeBoldText = true
-        }
-        val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(34, 211, 238)
-            textSize = (h * 0.028f).coerceIn(7f, 16f)
-        }
-        canvas.drawText("${scene.title} • ${motion.label} • ${fps}fps", w * 0.04f, h - barH * 0.56f, titlePaint)
-        val engineTag = if (analyzedScene != null || refBitmap != null) {
-            "FL-Tiny I2V Procedural (Non-Neural • ${colorGrade.label})"
-        } else {
-            "FL-Tiny Structural Synth (${colorGrade.label})"
-        }
-        canvas.drawText("$engineTag | Anchor ${scene.continuityAnchor}", w * 0.04f, h - barH * 0.22f, subPaint)
 
         if (progress < 0.18f && scene.transitionIn == "dip_to_black") {
             val tFade = 1f - (progress / 0.18f)

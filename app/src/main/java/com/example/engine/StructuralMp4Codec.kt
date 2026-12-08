@@ -28,7 +28,9 @@ object StructuralMp4Codec {
         val durationMs: Long,
         val frameCount: Int,
         val hasVideoTrack: Boolean,
-        val codec: String
+        val codec: String,
+        val hasAudioTrack: Boolean = false,
+        val audioDurationMs: Long = 0L
     )
 
     private class BitWriter {
@@ -181,6 +183,33 @@ object StructuralMp4Codec {
         return true
     }
 
+    fun addPcmAudioTrackToMp4(
+        videoMp4File: File,
+        wavFile: File,
+        outputMp4File: File
+    ): Boolean {
+        val parsedVideo = parseSingleTrackMp4(videoMp4File) ?: return false
+        val parsedWav = parsePcm16MonoWav(wavFile) ?: return false
+        if (parsedVideo.samples.isEmpty() || parsedWav.pcmLeBytes.isEmpty()) return false
+
+        writeDualTrackMp4(
+            outFile = outputMp4File,
+            width = parsedVideo.width,
+            height = parsedVideo.height,
+            avcC = parsedVideo.avcC,
+            videoSamples = parsedVideo.samples,
+            videoSampleDurationsMs = parsedVideo.sampleDurationsMs.toIntArray(),
+            audioSampleRate = parsedWav.sampleRate,
+            audioPcmLeBytes = parsedWav.pcmLeBytes
+        )
+        Log.i(
+            TAG,
+            "Muxed structural AVC + PCM(sowt) audio -> ${outputMp4File.name} " +
+                "(${parsedVideo.samples.size} video frames, ${parsedWav.sampleCount} audio samples @ ${parsedWav.sampleRate}Hz)"
+        )
+        return outputMp4File.exists() && outputMp4File.length() > 64L
+    }
+
     fun inspectMp4Metadata(file: File): Mp4ContainerInfo? {
         if (!file.exists() || file.length() < 32L) return null
         return runCatching {
@@ -188,72 +217,106 @@ object StructuralMp4Codec {
             val boxes = parseBoxes(data, 0, data.size)
             val moov = boxes.firstOrNull { it.type == "moov" } ?: return@runCatching null
             val moovBoxes = parseBoxes(data, moov.contentStart, moov.end)
-            val trak = moovBoxes.firstOrNull { it.type == "trak" } ?: return@runCatching null
-            val trakBoxes = parseBoxes(data, trak.contentStart, trak.end)
-            val mdia = trakBoxes.firstOrNull { it.type == "mdia" } ?: return@runCatching null
-            val mdiaBoxes = parseBoxes(data, mdia.contentStart, mdia.end)
-
-            var timescale = TIMESCALE
-            var durationUnits = 0L
-            mdiaBoxes.firstOrNull { it.type == "mdhd" }?.let { mdhd ->
-                val bb = ByteBuffer.wrap(data, mdhd.contentStart, mdhd.end - mdhd.contentStart).order(ByteOrder.BIG_ENDIAN)
-                val version = bb.get().toInt() and 0xFF
-                bb.position(bb.position() + 3) // flags
-                if (version == 1) {
-                    bb.long // creation
-                    bb.long // modification
-                    timescale = bb.int.coerceAtLeast(1)
-                    durationUnits = bb.long
-                } else {
-                    bb.int // creation
-                    bb.int // modification
-                    timescale = bb.int.coerceAtLeast(1)
-                    durationUnits = bb.int.toLong() and 0xFFFFFFFFL
-                }
-            }
-
-            val minf = mdiaBoxes.firstOrNull { it.type == "minf" } ?: return@runCatching null
-            val minfBoxes = parseBoxes(data, minf.contentStart, minf.end)
-            val stbl = minfBoxes.firstOrNull { it.type == "stbl" } ?: return@runCatching null
-            val stblBoxes = parseBoxes(data, stbl.contentStart, stbl.end)
+            val traks = moovBoxes.filter { it.type == "trak" }
+            if (traks.isEmpty()) return@runCatching null
 
             var width = 0
             var height = 0
             var hasVideo = false
             var codecName = "avc1"
-            stblBoxes.firstOrNull { it.type == "stsd" }?.let { stsd ->
-                val entriesStart = stsd.contentStart + 8
-                if (entriesStart < stsd.end) {
-                    val sampleEntries = parseBoxes(data, entriesStart, stsd.end)
-                    val entry = sampleEntries.firstOrNull()
-                    if (entry != null) {
-                        codecName = entry.type
-                        hasVideo = entry.type in setOf("avc1", "avc3", "hvc1", "hev1", "mp4v")
-                        if (entry.contentStart + 30 <= entry.end) {
-                            val bb = ByteBuffer.wrap(data, entry.contentStart + 24, 4).order(ByteOrder.BIG_ENDIAN)
-                            width = bb.short.toInt() and 0xFFFF
-                            height = bb.short.toInt() and 0xFFFF
+            var videoDurationMs = 0L
+            var frameCount = 0
+
+            var hasAudio = false
+            var audioDurationMs = 0L
+
+            for (trak in traks) {
+                val trakBoxes = parseBoxes(data, trak.contentStart, trak.end)
+                val mdia = trakBoxes.firstOrNull { it.type == "mdia" } ?: continue
+                val mdiaBoxes = parseBoxes(data, mdia.contentStart, mdia.end)
+
+                var timescale = TIMESCALE
+                var durationUnits = 0L
+                mdiaBoxes.firstOrNull { it.type == "mdhd" }?.let { mdhd ->
+                    val bb = ByteBuffer.wrap(data, mdhd.contentStart, mdhd.end - mdhd.contentStart).order(ByteOrder.BIG_ENDIAN)
+                    val version = bb.get().toInt() and 0xFF
+                    bb.position(bb.position() + 3)
+                    if (version == 1) {
+                        bb.long; bb.long
+                        timescale = bb.int.coerceAtLeast(1)
+                        durationUnits = bb.long
+                    } else {
+                        bb.int; bb.int
+                        timescale = bb.int.coerceAtLeast(1)
+                        durationUnits = bb.int.toLong() and 0xFFFFFFFFL
+                    }
+                }
+                val trackDurMs = if (timescale > 0) (durationUnits * 1000L) / timescale else 0L
+
+                val handlerType = mdiaBoxes.firstOrNull { it.type == "hdlr" }?.let { hdlr ->
+                    if (hdlr.contentStart + 12 <= hdlr.end) {
+                        String(data, hdlr.contentStart + 8, 4, Charsets.US_ASCII)
+                    } else ""
+                } ?: ""
+
+                val minf = mdiaBoxes.firstOrNull { it.type == "minf" } ?: continue
+                val minfBoxes = parseBoxes(data, minf.contentStart, minf.end)
+                val stbl = minfBoxes.firstOrNull { it.type == "stbl" } ?: continue
+                val stblBoxes = parseBoxes(data, stbl.contentStart, stbl.end)
+
+                var entryCodec = ""
+                var entryW = 0
+                var entryH = 0
+                stblBoxes.firstOrNull { it.type == "stsd" }?.let { stsd ->
+                    val entriesStart = stsd.contentStart + 8
+                    if (entriesStart < stsd.end) {
+                        val sampleEntries = parseBoxes(data, entriesStart, stsd.end)
+                        val entry = sampleEntries.firstOrNull()
+                        if (entry != null) {
+                            entryCodec = entry.type
+                            if (entryCodec in setOf("avc1", "avc3", "hvc1", "hev1", "mp4v") &&
+                                entry.contentStart + 30 <= entry.end
+                            ) {
+                                val bb = ByteBuffer.wrap(data, entry.contentStart + 24, 4).order(ByteOrder.BIG_ENDIAN)
+                                entryW = bb.short.toInt() and 0xFFFF
+                                entryH = bb.short.toInt() and 0xFFFF
+                            }
                         }
                     }
                 }
-            }
 
-            var frameCount = 0
-            stblBoxes.firstOrNull { it.type == "stsz" }?.let { stsz ->
-                if (stsz.contentStart + 12 <= stsz.end) {
-                    val bb = ByteBuffer.wrap(data, stsz.contentStart + 8, 4).order(ByteOrder.BIG_ENDIAN)
-                    frameCount = bb.int.coerceAtLeast(0)
+                var sampleCnt = 0
+                stblBoxes.firstOrNull { it.type == "stsz" }?.let { stsz ->
+                    if (stsz.contentStart + 12 <= stsz.end) {
+                        val bb = ByteBuffer.wrap(data, stsz.contentStart + 8, 4).order(ByteOrder.BIG_ENDIAN)
+                        sampleCnt = bb.int.coerceAtLeast(0)
+                    }
+                }
+
+                val isVide = handlerType == "vide" || entryCodec in setOf("avc1", "avc3", "hvc1", "hev1", "mp4v")
+                val isSoun = handlerType == "soun" || entryCodec in setOf("mp4a", "sowt", "twos", "lpcm")
+                if (isVide && !hasVideo) {
+                    hasVideo = true
+                    codecName = entryCodec.ifBlank { "avc1" }
+                    width = entryW
+                    height = entryH
+                    videoDurationMs = trackDurMs
+                    frameCount = sampleCnt
+                } else if (isSoun && !hasAudio) {
+                    hasAudio = true
+                    audioDurationMs = trackDurMs
                 }
             }
 
-            val durationMs = if (timescale > 0) (durationUnits * 1000L) / timescale else 0L
             Mp4ContainerInfo(
                 width = width,
                 height = height,
-                durationMs = durationMs,
+                durationMs = videoDurationMs,
                 frameCount = frameCount,
                 hasVideoTrack = hasVideo,
-                codec = codecName
+                codec = codecName,
+                hasAudioTrack = hasAudio,
+                audioDurationMs = audioDurationMs
             )
         }.getOrNull()
     }
@@ -698,7 +761,14 @@ object StructuralMp4Codec {
             val topBoxes = parseBoxes(data, 0, data.size)
             val moov = topBoxes.firstOrNull { it.type == "moov" } ?: return@runCatching null
             val moovChildren = parseBoxes(data, moov.contentStart, moov.end)
-            val trak = moovChildren.firstOrNull { it.type == "trak" } ?: return@runCatching null
+            val trak = moovChildren.filter { it.type == "trak" }.firstOrNull { candidate ->
+                val mdiaBox = parseBoxes(data, candidate.contentStart, candidate.end)
+                    .firstOrNull { it.type == "mdia" } ?: return@firstOrNull false
+                val hdlrBox = parseBoxes(data, mdiaBox.contentStart, mdiaBox.end)
+                    .firstOrNull { it.type == "hdlr" } ?: return@firstOrNull false
+                hdlrBox.contentStart + 12 <= hdlrBox.end &&
+                    String(data, hdlrBox.contentStart + 8, 4, Charsets.US_ASCII) == "vide"
+            } ?: moovChildren.firstOrNull { it.type == "trak" } ?: return@runCatching null
             val mdia = parseBoxes(data, trak.contentStart, trak.end).firstOrNull { it.type == "mdia" } ?: return@runCatching null
             val mdiaChildren = parseBoxes(data, mdia.contentStart, mdia.end)
 
@@ -788,5 +858,294 @@ object StructuralMp4Codec {
             if (samples.size != sampleCount) return@runCatching null
             ParsedTrackMp4(width, height, avcC, samples, durationsMs.take(sampleCount))
         }.getOrNull()
+    }
+
+    private data class ParsedWavPcm(
+        val sampleRate: Int,
+        val sampleCount: Int,
+        val pcmLeBytes: ByteArray
+    )
+
+    private fun parsePcm16MonoWav(file: File): ParsedWavPcm? {
+        if (!file.exists() || file.length() <= 44L) return null
+        return runCatching {
+            val bytes = file.readBytes()
+            if (bytes.size <= 44) return@runCatching null
+            val riff = String(bytes, 0, 4, Charsets.US_ASCII)
+            val wave = String(bytes, 8, 4, Charsets.US_ASCII)
+            if (riff != "RIFF" || wave != "WAVE") return@runCatching null
+
+            var pos = 12
+            var sampleRate = 16_000
+            var channels = 1
+            var bitsPerSample = 16
+            var pcmData: ByteArray? = null
+
+            while (pos + 8 <= bytes.size) {
+                val chunkId = String(bytes, pos, 4, Charsets.US_ASCII)
+                val chunkSize = ByteBuffer.wrap(bytes, pos + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                val dataStart = pos + 8
+                val safeEnd = minOf(bytes.size, dataStart + chunkSize.coerceAtLeast(0))
+                when (chunkId) {
+                    "fmt " -> if (dataStart + 16 <= safeEnd) {
+                        val bb = ByteBuffer.wrap(bytes, dataStart, 16).order(ByteOrder.LITTLE_ENDIAN)
+                        bb.short // audioFormat
+                        channels = (bb.short.toInt() and 0xFFFF).coerceAtLeast(1)
+                        sampleRate = bb.int.coerceAtLeast(8000)
+                        bb.int // byteRate
+                        bb.short // blockAlign
+                        bitsPerSample = (bb.short.toInt() and 0xFFFF).coerceAtLeast(8)
+                    }
+                    "data" -> if (safeEnd > dataStart) {
+                        pcmData = bytes.copyOfRange(dataStart, safeEnd)
+                    }
+                }
+                val padded = chunkSize + (chunkSize and 1)
+                pos = dataStart + padded.coerceAtLeast(0)
+            }
+
+            val raw = pcmData ?: return@runCatching null
+            if (bitsPerSample != 16) return@runCatching null
+            val monoBytes = if (channels == 1) {
+                raw
+            } else {
+                val frames = raw.size / (2 * channels)
+                val out = ByteArray(frames * 2)
+                val inBb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                val outBb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                for (f in 0 until frames) {
+                    var sum = 0
+                    for (c in 0 until channels) {
+                        sum += inBb.short.toInt()
+                    }
+                    outBb.putShort((sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+                }
+                out
+            }
+            val evenLen = monoBytes.size and -2
+            val trimmed = if (evenLen == monoBytes.size) monoBytes else monoBytes.copyOf(evenLen)
+            ParsedWavPcm(sampleRate = sampleRate, sampleCount = evenLen / 2, pcmLeBytes = trimmed)
+        }.getOrNull()
+    }
+
+    private fun writeDualTrackMp4(
+        outFile: File,
+        width: Int,
+        height: Int,
+        avcC: ByteArray,
+        videoSamples: List<ByteArray>,
+        videoSampleDurationsMs: IntArray,
+        audioSampleRate: Int,
+        audioPcmLeBytes: ByteArray
+    ) {
+        outFile.parentFile?.mkdirs()
+        if (outFile.exists()) outFile.delete()
+
+        val videoDurMs = videoSampleDurationsMs.sumOf { it.toLong() }.coerceAtLeast(1L)
+        val audioSampleCount = (audioPcmLeBytes.size / 2).coerceAtLeast(1)
+        val audioDurMs = (audioSampleCount.toLong() * 1000L) / audioSampleRate.toLong()
+        val movieDurMs = maxOf(videoDurMs, audioDurMs)
+
+        val videoPayloadBytes = videoSamples.sumOf { it.size }
+        val totalMdatPayload = videoPayloadBytes.toLong() + audioPcmLeBytes.size.toLong()
+        val ftyp = buildFtypBox()
+
+        val dummyMoov = buildMoovDual(
+            movieDurMs = movieDurMs,
+            videoDurMs = videoDurMs,
+            width = width,
+            height = height,
+            avcC = avcC,
+            videoSamples = videoSamples,
+            videoSampleDurationsMs = videoSampleDurationsMs,
+            audioDurMs = audioDurMs,
+            audioSampleRate = audioSampleRate,
+            audioSampleCount = audioSampleCount,
+            vChunkOffset = 0,
+            aChunkOffset = 0
+        )
+        val mdatOffset = ftyp.size + dummyMoov.size
+        val realVideoChunkOffset = mdatOffset + 8
+        val realAudioChunkOffset = realVideoChunkOffset + videoPayloadBytes
+        val realMoov = buildMoovDual(
+            movieDurMs = movieDurMs,
+            videoDurMs = videoDurMs,
+            width = width,
+            height = height,
+            avcC = avcC,
+            videoSamples = videoSamples,
+            videoSampleDurationsMs = videoSampleDurationsMs,
+            audioDurMs = audioDurMs,
+            audioSampleRate = audioSampleRate,
+            audioSampleCount = audioSampleCount,
+            vChunkOffset = realVideoChunkOffset,
+            aChunkOffset = realAudioChunkOffset
+        )
+
+        FileOutputStream(outFile).use { fos ->
+            fos.write(ftyp)
+            fos.write(realMoov)
+            val mdatHeader = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN)
+            mdatHeader.putInt((8L + totalMdatPayload).toInt())
+            mdatHeader.put("mdat".toByteArray(Charsets.US_ASCII))
+            fos.write(mdatHeader.array())
+            for (s in videoSamples) {
+                fos.write(s)
+            }
+            fos.write(audioPcmLeBytes)
+        }
+    }
+
+    private fun buildMoovDual(
+        movieDurMs: Long,
+        videoDurMs: Long,
+        width: Int,
+        height: Int,
+        avcC: ByteArray,
+        videoSamples: List<ByteArray>,
+        videoSampleDurationsMs: IntArray,
+        audioDurMs: Long,
+        audioSampleRate: Int,
+        audioSampleCount: Int,
+        vChunkOffset: Int,
+        aChunkOffset: Int
+    ): ByteArray {
+        val mvhd = buildMvhdBoxDual(movieDurMs)
+        val videoTrak = buildTrakBox(width, height, videoDurMs, avcC, videoSamples, videoSampleDurationsMs, vChunkOffset)
+        val audioTrak = buildAudioTrakBox(audioDurMs, audioSampleRate, audioSampleCount, aChunkOffset)
+        return box("moov", mvhd + videoTrak + audioTrak)
+    }
+
+    private fun buildMvhdBoxDual(totalDurMs: Long): ByteArray {
+        val bb = ByteBuffer.allocate(100).order(ByteOrder.BIG_ENDIAN)
+        bb.putInt(0)
+        bb.putInt(0); bb.putInt(0)
+        bb.putInt(TIMESCALE)
+        bb.putInt(totalDurMs.toInt())
+        bb.putInt(0x00010000)
+        bb.putShort(0x0100)
+        bb.putShort(0)
+        bb.putInt(0); bb.putInt(0)
+        bb.putInt(0x00010000); bb.putInt(0); bb.putInt(0)
+        bb.putInt(0); bb.putInt(0x00010000); bb.putInt(0)
+        bb.putInt(0); bb.putInt(0); bb.putInt(0x40000000)
+        repeat(6) { bb.putInt(0) }
+        bb.putInt(3) // next_track_ID
+        return box("mvhd", bb.array())
+    }
+
+    private fun buildAudioTrakBox(
+        audioDurMs: Long,
+        sampleRate: Int,
+        sampleCount: Int,
+        chunkOffset: Int
+    ): ByteArray {
+        val tkhd = ByteBuffer.allocate(84).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0x00000003)
+            putInt(0); putInt(0)
+            putInt(2) // track_ID = 2
+            putInt(0)
+            putInt(audioDurMs.toInt())
+            putInt(0); putInt(0)
+            putShort(0); putShort(0)
+            putShort(0x0100); putShort(0) // audio volume = 1.0
+            putInt(0x00010000); putInt(0); putInt(0)
+            putInt(0); putInt(0x00010000); putInt(0)
+            putInt(0); putInt(0); putInt(0x40000000)
+            putInt(0); putInt(0) // width/height = 0 for audio
+        }.array().let { box("tkhd", it) }
+
+        val mdhd = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0)
+            putInt(0); putInt(0)
+            putInt(sampleRate)
+            putInt(sampleCount)
+            putShort(0x55C4)
+            putShort(0)
+        }.array().let { box("mdhd", it) }
+
+        val hdlr = ByteArrayOutputStream().apply {
+            write(ByteArray(4))
+            write(ByteArray(4))
+            write("soun".toByteArray(Charsets.US_ASCII))
+            write(ByteArray(12))
+            write("FaceLook SoundHandler\u0000".toByteArray(Charsets.US_ASCII))
+        }.toByteArray().let { box("hdlr", it) }
+
+        val smhd = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0) // version + flags
+            putShort(0) // balance
+            putShort(0) // reserved
+        }.array().let { box("smhd", it) }
+
+        val urlBox = box("url ", ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(1).array())
+        val dref = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(0); putInt(1)
+        }.array() + urlBox
+        val dinf = box("dinf", box("dref", dref))
+
+        val sowtEntry = box(
+            "sowt",
+            ByteBuffer.allocate(28).order(ByteOrder.BIG_ENDIAN).apply {
+                put(ByteArray(6)) // reserved
+                putShort(1) // data_reference_index
+                putShort(0) // version 0
+                putShort(0) // revision
+                putInt(0) // vendor
+                putShort(1) // channelcount = mono
+                putShort(16) // samplesize = 16-bit
+                putShort(0) // compressionId
+                putShort(0) // packetSize
+                putInt(sampleRate shl 16) // fixed-point 16.16 sampleRate
+            }.array()
+        )
+        val stsd = box(
+            "stsd",
+            ByteBuffer.allocate(8 + sowtEntry.size).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0); putInt(1)
+                put(sowtEntry)
+            }.array()
+        )
+
+        val stts = box(
+            "stts",
+            ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0); putInt(1)
+                putInt(sampleCount) // sample_count
+                putInt(1) // sample_delta (1 audio sample at timescale=sampleRate)
+            }.array()
+        )
+
+        val stsc = box(
+            "stsc",
+            ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0); putInt(1)
+                putInt(1) // first_chunk
+                putInt(sampleCount) // all PCM samples in 1 contiguous chunk
+                putInt(1)
+            }.array()
+        )
+
+        val stsz = box(
+            "stsz",
+            ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0)
+                putInt(2) // uniform sample size = 2 bytes per 16-bit mono sample
+                putInt(sampleCount)
+            }.array()
+        )
+
+        val stco = box(
+            "stco",
+            ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0); putInt(1)
+                putInt(chunkOffset)
+            }.array()
+        )
+
+        val stbl = box("stbl", stsd + stts + stsc + stsz + stco)
+        val minf = box("minf", smhd + dinf + stbl)
+        val mdia = box("mdia", mdhd + hdlr + minf)
+        return box("trak", tkhd + mdia)
     }
 }

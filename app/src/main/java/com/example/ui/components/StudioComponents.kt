@@ -128,12 +128,17 @@ fun ProjectSummaryCard(
         androidx.compose.runtime.mutableStateOf<com.example.engine.VideoMediaInspector.VideoFileMetadata?>(null)
     }
     androidx.compose.runtime.LaunchedEffect(project.id, project.finalMp4Path, project.updatedAt) {
+        val sceneFallbackMs = if (project.totalScenes > 0) {
+            project.totalScenes.toLong() * project.sceneDurationSec.coerceAtLeast(4) * 1000L
+        } else {
+            project.targetMinutes * 60_000L
+        }
         videoMeta = if (!project.finalMp4Path.isNullOrBlank()) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 com.example.engine.VideoMediaInspector.inspectVideoSource(
                     context = context,
                     pathOrUri = project.finalMp4Path,
-                    fallbackDurationMs = project.targetMinutes * 60_000L,
+                    fallbackDurationMs = sceneFallbackMs,
                     fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
                 )
             }

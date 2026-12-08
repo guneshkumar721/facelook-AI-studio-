@@ -99,16 +99,30 @@ class FLSceneIntelligence:
         if not sentences:
             sentences = [clean_prompt]
 
+        south_asian = any(
+            k in f"{title} {clean_prompt}".lower()
+            for k in ("tum", "meri", "duniya", "ishq", "pyar", "mohabbat", "dil", "zindagi", "kahani", "lahore", "karachi", "mumbai")
+        )
+        cast_roster = (
+            "Hero: Aarav (25, navy sherwani coat, dark swept hair, warm baritone); "
+            "Heroine: Zoya (23, crimson-gold anarkali & flowing dupatta, expressive amber eyes); "
+            "Supporting: Kabir (30, slate trench scarf, trusted confidant)"
+            if south_asian
+            else "Hero: Liam (25, dark jacket); Heroine: Maya (23, crimson coat); Supporting: Devon (30, trench)"
+        )
         character_bible = (
             f"[ANCHOR:{seed_hex}] Style={visual_style}; "
-            f"CoreSubject={sentences[0][:120]}; Lighting=CohesiveGlobalExposure"
+            f"Cast=[{cast_roster}]; "
+            f"Story={sentences[0][:120]}; Lighting=CohesiveGlobalExposure"
         )
 
+        shot_cycle = ("wide_establishing", "two_shot_medium", "close_up_hero", "close_up_heroine", "over_the_shoulder", "tracking_walk")
         scenes: List[ScenePlan] = []
         for idx in range(scene_count):
             beat = self.ARC_BEATS[min(len(self.ARC_BEATS) - 1, (idx * len(self.ARC_BEATS)) // max(1, scene_count))]
             base_sentence = sentences[idx % len(sentences)]
             camera = self.CAMERA_CYCLE[idx % len(self.CAMERA_CYCLE)]
+            shot = shot_cycle[idx % len(shot_cycle)]
             transition = "dip_to_black" if idx == 0 else self.TRANSITION_CYCLE[idx % len(self.TRANSITION_CYCLE)]
 
             # Last scene trims remainder if total_seconds not evenly divisible
@@ -116,7 +130,8 @@ class FLSceneIntelligence:
             dur = min(scene_duration_sec, max(4, remaining))
 
             visual_prompt = (
-                f"Scene {idx + 1}/{scene_count} ({beat}). {base_sentence}. "
+                f"Scene {idx + 1}/{scene_count} ({beat}, {shot}). {base_sentence}. "
+                f"Cast: {cast_roster}. "
                 f"Visual Style: {visual_style}. Camera: {camera}. "
                 f"Continuity Anchor: {seed_hex}."
             )

@@ -18,15 +18,32 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * FL-Voice & Subtitle Engine:
- * - Generates synchronized SRT subtitles from scenes.
- * - Synthesizes speech using Android's offline/system TextToSpeech for EN/UR/HI when installed.
- * - Generates a clean ambient PCM WAV audio bed when TTS voice data is unavailable.
+ * - Generates timed dialogue SRT subtitles from screenplay turns & scenes.
+ * - Synthesizes distinct per-character voices (Hero / Heroine / Supporting) using Android TTS
+ *   when installed, or expressive formant-syllable vocal synthesis matched to each actor's
+ *   formantBaseHz & emotion when offline TTS packs are unavailable.
+ * - Produces a 24Hz speech amplitude envelope synced cleanly to the mouth lip-sync renderer.
+ * - Layers ambience, SFX cues, and multi-chord emotional score for full film duration (no 30s cap).
  */
 class FlVoiceAndSubtitleEngine(private val context: Context) {
+
+    data class FilmAudioMixResult(
+        val wavFile: File,
+        val label: String,
+        val lipSyncEnvelope24Hz: FloatArray,
+        val spokenDialogueCount: Int,
+        val hasSystemTts: Boolean
+    )
 
     fun buildSrtContent(scenes: List<SceneEntity>): String {
         val sb = StringBuilder()
@@ -49,6 +66,162 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
         return outFile
     }
 
+    fun buildScreenplaySrtContent(
+        screenplay: FlDirectorEngine.DirectorScreenplay,
+        scenes: List<SceneEntity>
+    ): String {
+        val sortedScenes = scenes.sortedBy { it.sceneIndex }
+        val sb = StringBuilder()
+        var cueNum = 1
+        var cursorSec = 0.0
+        for (sc in sortedScenes) {
+            val dir = screenplay.scenes.getOrNull(sc.sceneIndex)
+            if (dir != null && dir.dialogues.isNotEmpty()) {
+                for (turn in dir.dialogues) {
+                    val tStart = cursorSec + turn.startSec.toDouble()
+                    val tEnd = cursorSec + turn.endSec.toDouble().coerceAtLeast(turn.startSec.toDouble() + 0.5)
+                    sb.append("${cueNum++}\n")
+                    sb.append("${formatSrtTime(tStart)} --> ${formatSrtTime(tEnd)}\n")
+                    sb.append("${turn.speakerName}: \"${turn.text}\"\n\n")
+                }
+            } else {
+                sb.append("${cueNum++}\n")
+                sb.append("${formatSrtTime(cursorSec)} --> ${formatSrtTime(cursorSec + sc.durationSec)}\n")
+                sb.append("${sc.subtitleText.ifBlank { sc.title }}\n\n")
+            }
+            cursorSec += sc.durationSec
+        }
+        return sb.toString()
+    }
+
+    fun writeScreenplaySrtFile(
+        screenplay: FlDirectorEngine.DirectorScreenplay,
+        scenes: List<SceneEntity>,
+        outFile: File
+    ): File {
+        outFile.parentFile?.mkdirs()
+        outFile.writeText(buildScreenplaySrtContent(screenplay, scenes), Charsets.UTF_8)
+        return outFile
+    }
+
+    suspend fun synthesizeScreenplayFilmAudio(
+        screenplay: FlDirectorEngine.DirectorScreenplay,
+        scenes: List<SceneEntity>,
+        language: VoiceLanguage,
+        outWavFile: File,
+        ambientKind: String = "mountain_wind",
+        musicMood: String = "Ambient Cinema",
+        sampleRate: Int = 16_000
+    ): FilmAudioMixResult = withContext(Dispatchers.IO) {
+        outWavFile.parentFile?.mkdirs()
+        val sortedScenes = scenes.sortedBy { it.sceneIndex }
+        val totalSec = sortedScenes.sumOf { it.durationSec }.coerceAtLeast(1)
+        val numSamples = totalSec * sampleRate
+        val speechTrack = FloatArray(numSamples)
+        val castById = screenplay.cast.associateBy { it.id }
+
+        val tempTurnDir = File(outWavFile.parentFile, ".tts_turns").apply { mkdirs() }
+        var ttsTurnSuccessCount = 0
+        var totalTurns = 0
+
+        try {
+            var cursorSec = 0f
+            for (sc in sortedScenes) {
+                val dir = screenplay.scenes.getOrNull(sc.sceneIndex)
+                    ?: FlDirectorEngine.fallbackDirectionForScene(sc, screenplay.visualStyle).second
+                val sceneDur = sc.durationSec.toFloat().coerceAtLeast(1f)
+
+                for (turn in dir.dialogues) {
+                    totalTurns++
+                    val actor = castById[turn.speakerId] ?: screenplay.cast.firstOrNull()
+                    val pitch = actor?.voicePitch ?: 1.0f
+                    val rate = actor?.voiceRate ?: 1.0f
+                    val baseHz = actor?.formantBaseHz ?: 135f
+
+                    val startSample = ((cursorSec + turn.startSec) * sampleRate).toInt().coerceIn(0, numSamples - 1)
+                    val endSample = ((cursorSec + turn.endSec) * sampleRate).toInt().coerceIn(startSample + 1, numSamples)
+                    val windowLen = endSample - startSample
+
+                    val rawTurnWav = File(tempTurnDir, "turn_${sc.sceneIndex}_$totalTurns.wav")
+                    val ttsOk = tryTtsToFile(
+                        text = turn.text,
+                        language = language,
+                        outFile = rawTurnWav,
+                        pitch = pitch,
+                        rate = rate
+                    )
+                    val ttsSamples = if (ttsOk && rawTurnWav.exists() && rawTurnWav.length() > 44L) {
+                        readWavNormalizedPcm(rawTurnWav)
+                    } else null
+                    if (rawTurnWav.exists()) rawTurnWav.delete()
+
+                    if (ttsSamples != null && ttsSamples.isNotEmpty()) {
+                        ttsTurnSuccessCount++
+                        val copyLen = minOf(ttsSamples.size, windowLen)
+                        for (k in 0 until copyLen) {
+                            speechTrack[startSample + k] += ttsSamples[k]
+                        }
+                    } else {
+                        synthesizeExpressiveCharacterTurn(
+                            outBuffer = speechTrack,
+                            startIdx = startSample,
+                            sampleCount = windowLen,
+                            text = turn.text,
+                            baseHz = baseHz,
+                            emotion = turn.emotion,
+                            sampleRate = sampleRate
+                        )
+                    }
+                }
+                cursorSec += sceneDur
+            }
+        } finally {
+            tempTurnDir.deleteRecursively()
+        }
+
+        // Compute true 24 Hz vocal envelope directly from spoken track for accurate mouth lip-sync
+        val envLen = totalSec * 24
+        val envelope = FloatArray(envLen)
+        val samplesPerFrame = (sampleRate / 24).coerceAtLeast(1)
+        for (f in 0 until envLen) {
+            val s0 = f * samplesPerFrame
+            val s1 = minOf(numSamples, s0 + samplesPerFrame)
+            if (s1 > s0) {
+                var sumSq = 0.0
+                for (s in s0 until s1) {
+                    val v = speechTrack[s].toDouble()
+                    sumSq += v * v
+                }
+                val rms = sqrt(sumSq / (s1 - s0)).toFloat()
+                envelope[f] = (rms * 4.2f).coerceIn(0f, 1f)
+            }
+        }
+
+        writeLayeredFilmWav(
+            outFile = outWavFile,
+            speechTrack = speechTrack,
+            screenplay = screenplay,
+            scenes = sortedScenes,
+            ambientKind = ambientKind,
+            musicMood = musicMood,
+            sampleRate = sampleRate
+        )
+
+        val voiceSourceLabel = if (ttsTurnSuccessCount > 0) {
+            "Multi-Character ${language.label} TTS (${screenplay.cast.size} cast, $totalTurns dialogue turns) + SFX + Score"
+        } else {
+            "Multi-Character Formant Voices (${screenplay.cast.size} cast, $totalTurns dialogue turns) + Ambience + SFX + Score"
+        }
+        Log.i("FlVoiceEngine", "Synthesized film audio ${outWavFile.name} (${totalSec}s, $totalTurns turns): $voiceSourceLabel")
+        FilmAudioMixResult(
+            wavFile = outWavFile,
+            label = voiceSourceLabel,
+            lipSyncEnvelope24Hz = envelope,
+            spokenDialogueCount = totalTurns,
+            hasSystemTts = ttsTurnSuccessCount > 0
+        )
+    }
+
     suspend fun synthesizeVoiceOrAmbientWav(
         scriptText: String,
         language: VoiceLanguage,
@@ -58,12 +231,13 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
         musicMood: String = "Ambient Cinema"
     ): Pair<File, String> = withContext(Dispatchers.IO) {
         outWavFile.parentFile?.mkdirs()
+        val fullDuration = durationSec.coerceAtLeast(1)
         val rawVoiceFile = File(outWavFile.parentFile, "${outWavFile.nameWithoutExtension}_tts_raw.wav")
-        val ttsAttempt = tryTtsToFile(scriptText.take(1500), language, rawVoiceFile)
+        val ttsAttempt = tryTtsToFile(scriptText.take(2000), language, rawVoiceFile, pitch = 1.0f, rate = 1.0f)
         val hasVoice = ttsAttempt && rawVoiceFile.exists() && rawVoiceFile.length() > 44L
         mixCinematicAudioWav(
             outFile = outWavFile,
-            durationSec = durationSec.coerceIn(1, 30),
+            durationSec = fullDuration,
             ambientKind = ambientKind,
             musicMood = musicMood,
             voiceWavFile = if (hasVoice) rawVoiceFile else null
@@ -83,19 +257,171 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
         ambientKind: String = "mountain_wind",
         musicMood: String = "Ambient Cinema",
         voiceWavFile: File? = null,
-        sampleRate: Int = 16000
+        sampleRate: Int = 16_000
     ): File {
         outFile.parentFile?.mkdirs()
         val numSamples = durationSec.coerceAtLeast(1) * sampleRate
-        val dataBytes = numSamples * 2
-        val voicePcm: ShortArray? = voiceWavFile?.takeIf { it.exists() && it.length() > 44L }?.let { file ->
-            runCatching {
-                val bytes = file.readBytes()
-                val pcmLen = (bytes.size - 44) / 2
-                val bb = ByteBuffer.wrap(bytes, 44, pcmLen * 2).order(ByteOrder.LITTLE_ENDIAN)
-                ShortArray(pcmLen) { bb.short }
-            }.getOrNull()
+        val speechTrack = FloatArray(numSamples)
+        val voicePcm = voiceWavFile?.takeIf { it.exists() && it.length() > 44L }?.let { readWavNormalizedPcm(it) }
+        if (voicePcm != null) {
+            val copyLen = minOf(voicePcm.size, numSamples)
+            System.arraycopy(voicePcm, 0, speechTrack, 0, copyLen)
         }
+        val emptyScreenplay = FlDirectorEngine.directFilm(
+            title = "Ambient Mix",
+            prompt = ambientKind,
+            sceneCount = 1,
+            sceneDurations = listOf(durationSec.coerceAtLeast(1)),
+            visualStyle = "Cinematic Realism",
+            voiceLanguage = VoiceLanguage.ENGLISH
+        )
+        val dummyScene = listOf(
+            SceneEntity(
+                id = "mix_s1",
+                projectId = "mix",
+                sceneIndex = 0,
+                title = "Scene 1",
+                visualPrompt = ambientKind,
+                continuityAnchor = "0000",
+                cameraMotion = "dolly_movement",
+                transitionIn = "cut",
+                durationSec = durationSec.coerceAtLeast(1),
+                subtitleText = "",
+                status = "completed",
+                retryCount = 0,
+                clipPath = null,
+                lastError = null
+            )
+        )
+        writeLayeredFilmWav(
+            outFile = outFile,
+            speechTrack = speechTrack,
+            screenplay = emptyScreenplay,
+            scenes = dummyScene,
+            ambientKind = ambientKind,
+            musicMood = musicMood,
+            sampleRate = sampleRate
+        )
+        return outFile
+    }
+
+    fun writeAmbientWav(outFile: File, durationSec: Int, sampleRate: Int = 16_000): File {
+        return mixCinematicAudioWav(
+            outFile = outFile,
+            durationSec = durationSec,
+            ambientKind = "mountain_wind",
+            musicMood = "Ambient Cinema",
+            voiceWavFile = null,
+            sampleRate = sampleRate
+        )
+    }
+
+    private fun synthesizeExpressiveCharacterTurn(
+        outBuffer: FloatArray,
+        startIdx: Int,
+        sampleCount: Int,
+        text: String,
+        baseHz: Float,
+        emotion: FlDirectorEngine.ActorEmotion,
+        sampleRate: Int
+    ) {
+        if (sampleCount <= 64) return
+        val tokens = text.split(Regex("\\s+")).filter { it.isNotBlank() }.ifEmpty { listOf("hmm") }
+        val totalSlots = tokens.size
+        val samplesPerWord = (sampleCount / totalSlots).coerceAtLeast(sampleRate / 6)
+
+        val vibDepth = when (emotion) {
+            FlDirectorEngine.ActorEmotion.LOVING -> 0.022
+            FlDirectorEngine.ActorEmotion.SORROW -> 0.018
+            FlDirectorEngine.ActorEmotion.DETERMINED -> 0.008
+            else -> 0.012
+        }
+        val pitchCurveSlope = when (emotion) {
+            FlDirectorEngine.ActorEmotion.SURPRISED -> 0.16
+            FlDirectorEngine.ActorEmotion.SORROW -> -0.14
+            FlDirectorEngine.ActorEmotion.HOPEFUL -> 0.08
+            else -> -0.05
+        }
+
+        for (wIdx in tokens.indices) {
+            val word = tokens[wIdx].lowercase(Locale.US)
+            val wStart = startIdx + wIdx * samplesPerWord
+            val wEnd = minOf(startIdx + sampleCount, wStart + (samplesPerWord * 0.84).toInt())
+            val wLen = (wEnd - wStart).coerceAtLeast(1)
+            val vowels = word.filter { it in "aeiou" }.ifEmpty { "a" }
+
+            // Add subtle plosive/fricative consonant onset if word starts with consonant
+            val startsWithFricative = word.firstOrNull()?.let { it in "sfshz" } == true
+            var rngState = word.hashCode() * 1103515245 + 12345
+
+            for (k in 0 until wLen) {
+                val outPos = wStart + k
+                if (outPos >= outBuffer.size) break
+                val t = k.toDouble() / sampleRate.toDouble()
+                val frac = k.toDouble() / wLen.toDouble()
+
+                val vowelChar = vowels[((frac * vowels.length).toInt()).coerceIn(0, vowels.lastIndex)]
+                val (f1, f2) = when (vowelChar) {
+                    'a' -> 720.0 to 1180.0
+                    'e' -> 520.0 to 1840.0
+                    'i' -> 310.0 to 2280.0
+                    'o' -> 460.0 to 840.0
+                    else -> 340.0 to 760.0
+                }
+
+                val wordEnv = sin(PI * frac).let { it * it }
+                val vib = 1.0 + vibDepth * sin(2.0 * PI * 5.2 * t)
+                val f0 = baseHz * (1.0 + pitchCurveSlope * frac) * vib
+
+                // Glottal pulse + dual vocal tract formants (clearly differentiates Hero ~118Hz vs Heroine ~216Hz)
+                val glottal = 0.55 * sin(2.0 * PI * f0 * t) +
+                    0.30 * sin(2.0 * PI * 2.0 * f0 * t) +
+                    0.15 * sin(2.0 * PI * 3.0 * f0 * t)
+                val formant1 = 0.42 * sin(2.0 * PI * f1 * t) * wordEnv
+                val formant2 = 0.20 * sin(2.0 * PI * f2 * t) * wordEnv
+
+                val consBurst = if (frac < 0.14) {
+                    rngState = rngState * 1664525 + 1013904223
+                    val n = ((rngState ushr 16) and 0x7FFF) / 16384.0 - 1.0
+                    n * (if (startsWithFricative) 0.18 else 0.10) * (1.0 - frac / 0.14)
+                } else 0.0
+
+                val voiceVal = (glottal * (0.45 + 0.55 * abs(sin(PI * frac * 2.0))) + formant1 + formant2 + consBurst) * wordEnv * 0.62
+                outBuffer[outPos] += voiceVal.toFloat()
+            }
+        }
+    }
+
+    private fun writeLayeredFilmWav(
+        outFile: File,
+        speechTrack: FloatArray,
+        screenplay: FlDirectorEngine.DirectorScreenplay,
+        scenes: List<SceneEntity>,
+        ambientKind: String,
+        musicMood: String,
+        sampleRate: Int
+    ) {
+        val numSamples = speechTrack.size
+        val dataBytes = numSamples * 2
+        val sortedScenes = scenes.sortedBy { it.sceneIndex }
+        val sceneBoundaries = ArrayList<Triple<Int, Int, FlDirectorEngine.SceneDirection>>()
+        var sampleCursor = 0
+        for (sc in sortedScenes) {
+            val sLen = sc.durationSec.coerceAtLeast(1) * sampleRate
+            val dir = screenplay.scenes.getOrNull(sc.sceneIndex)
+                ?: FlDirectorEngine.fallbackDirectionForScene(sc, screenplay.visualStyle).second
+            sceneBoundaries.add(Triple(sampleCursor, minOf(numSamples, sampleCursor + sLen), dir))
+            sampleCursor += sLen
+        }
+
+        // Emotional 4-chord progression (C minor / Ab major / Eb major / Bb major in Hz)
+        val chords = arrayOf(
+            doubleArrayOf(130.81, 196.00, 261.63, 311.13),
+            doubleArrayOf(103.83, 155.56, 207.65, 261.63),
+            doubleArrayOf(155.56, 233.08, 311.13, 392.00),
+            doubleArrayOf(116.54, 174.61, 233.08, 293.66)
+        )
+        val noMusic = musicMood.contains("No Music", ignoreCase = true) || musicMood == "none"
 
         FileOutputStream(outFile).use { fos ->
             val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
@@ -103,59 +429,105 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
             header.putInt(36 + dataBytes)
             header.put("WAVE".toByteArray(Charsets.US_ASCII))
             header.put("fmt ".toByteArray(Charsets.US_ASCII))
-            header.putInt(16) // PCM chunk size
-            header.putShort(1) // PCM format
-            header.putShort(1) // Mono
+            header.putInt(16)
+            header.putShort(1)
+            header.putShort(1)
             header.putInt(sampleRate)
             header.putInt(sampleRate * 2)
-            header.putShort(2) // Block align
-            header.putShort(16) // Bits per sample
+            header.putShort(2)
+            header.putShort(16)
             header.put("data".toByteArray(Charsets.US_ASCII))
             header.putInt(dataBytes)
             fos.write(header.array())
 
             val buf = ByteBuffer.allocate(sampleRate * 2).order(ByteOrder.LITTLE_ENDIAN)
-            var sampleIdx = 0
-            while (sampleIdx < numSamples) {
+            var idx = 0
+            var curBoundIdx = 0
+            var noiseState = 0x517cc1b7
+
+            while (idx < numSamples) {
                 buf.clear()
-                val chunkCount = minOf(sampleRate, numSamples - sampleIdx)
-                for (i in 0 until chunkCount) {
-                    val idx = sampleIdx + i
-                    val t = idx.toDouble() / sampleRate
-                    val voiceSig = if (voicePcm != null && idx < voicePcm.size) voicePcm[idx] / 32768.0 else 0.0
+                val chunk = minOf(sampleRate, numSamples - idx)
+                for (i in 0 until chunk) {
+                    val sIdx = idx + i
+                    val t = sIdx.toDouble() / sampleRate.toDouble()
+                    while (curBoundIdx + 1 < sceneBoundaries.size && sIdx >= sceneBoundaries[curBoundIdx].second) {
+                        curBoundIdx++
+                    }
+                    val dir = sceneBoundaries.getOrNull(curBoundIdx)?.third
 
-                    val ambientSig = when (ambientKind) {
+                    val voice = speechTrack[sIdx].toDouble()
+
+                    noiseState = noiseState * 1664525 + 1013904223
+                    val white = ((noiseState ushr 16) and 0x7FFF) / 16384.0 - 1.0
+
+                    val effectiveAmbient = when {
+                        ambientKind == "none" -> "none"
+                        dir?.weather == FlDirectorEngine.WeatherEffect.RAIN -> "city_rain"
+                        else -> ambientKind
+                    }
+                    val ambientSig = when (effectiveAmbient) {
                         "none" -> 0.0
-                        "city_rain" -> 0.05 * sin(317.0 * t) * sin(709.0 * t)
-                        "forest_dawn" -> 0.04 * (0.5 + 0.5 * sin(2.0 * Math.PI * 0.35 * t)) * sin(2.0 * Math.PI * 880.0 * t)
-                        else -> 0.05 * (0.5 + 0.5 * sin(2.0 * Math.PI * 0.18 * t)) * sin(137.0 * t) * kotlin.math.cos(293.0 * t)
+                        "city_rain" -> white * 0.038 + 0.018 * sin(317.0 * t) * cos(683.0 * t)
+                        "forest_dawn" -> 0.024 * (0.5 + 0.5 * sin(2.0 * PI * 0.45 * t)) * sin(2.0 * PI * 920.0 * t)
+                        else -> white * 0.018 * (0.5 + 0.5 * sin(2.0 * PI * 0.22 * t)) + 0.022 * sin(142.0 * t) * cos(284.0 * t)
                     }
 
-                    val padSig = if (musicMood.contains("No Music", ignoreCase = true) || musicMood == "none") {
-                        0.0
-                    } else {
-                        val baseF = if (musicMood.contains("Orchestral", ignoreCase = true)) 196.0 else 146.83
-                        0.06 * (sin(2.0 * Math.PI * baseF * t) + 0.5 * sin(2.0 * Math.PI * (baseF * 1.5) * t))
+                    val sfxSig = when (dir?.sfxCue) {
+                        "heartbeat_swell" -> {
+                            val beatPos = (t % 0.85)
+                            if (beatPos < 0.12) 0.11 * sin(2.0 * PI * 62.0 * beatPos) * (1.0 - beatPos / 0.12) else 0.0
+                        }
+                        "wind_chimes" -> 0.03 * (0.5 + 0.5 * sin(2.0 * PI * 0.3 * t)) * sin(2.0 * PI * 1318.5 * t)
+                        "morning_birds" -> if (sin(2.0 * PI * 1.4 * t) > 0.7) 0.04 * sin(2.0 * PI * (1800.0 + 400.0 * sin(24.0 * t)) * t) else 0.0
+                        else -> 0.0
                     }
 
-                    val duck = if (kotlin.math.abs(voiceSig) > 0.04) 0.45 else 1.0
-                    val mixed = kotlin.math.tanh(voiceSig * 0.85 + (ambientSig + padSig) * duck)
-                    val pcm = (mixed * Short.MAX_VALUE).toInt()
-                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    val musicSig = if (noMusic) 0.0 else {
+                        val barIdx = ((t / 4.0).toInt()) % chords.size
+                        val chord = chords[barIdx]
+                        val intensity = (dir?.musicIntensity ?: 0.6f).toDouble()
+                        val swell = 0.65 + 0.35 * sin(2.0 * PI * 0.25 * t)
+                        val pad = chord[0] * 0.0 + (
+                            0.42 * sin(2.0 * PI * chord[0] * t) +
+                                0.28 * sin(2.0 * PI * chord[1] * t) +
+                                0.20 * sin(2.0 * PI * chord[2] * t) +
+                                0.12 * sin(2.0 * PI * chord[3] * t)
+                            )
+                        pad * 0.095 * intensity * swell
+                    }
+
+                    val duck = if (abs(voice) > 0.035) 0.36 else 1.0
+                    val mixed = tanh(voice * 0.90 + (ambientSig + sfxSig + musicSig) * duck)
+                    val pcm = (mixed * Short.MAX_VALUE)
+                        .toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
                     buf.putShort(pcm)
                 }
-                fos.write(buf.array(), 0, chunkCount * 2)
-                sampleIdx += chunkCount
+                fos.write(buf.array(), 0, chunk * 2)
+                idx += chunk
             }
         }
-        return outFile
     }
 
-    fun writeAmbientWav(outFile: File, durationSec: Int, sampleRate: Int = 16000): File {
-        return mixCinematicAudioWav(outFile, durationSec, ambientKind = "mountain_wind", musicMood = "Ambient Cinema", voiceWavFile = null, sampleRate = sampleRate)
+    private fun readWavNormalizedPcm(file: File): FloatArray? {
+        return runCatching {
+            val bytes = file.readBytes()
+            if (bytes.size <= 44) return@runCatching null
+            val pcmLen = (bytes.size - 44) / 2
+            val bb = ByteBuffer.wrap(bytes, 44, pcmLen * 2).order(ByteOrder.LITTLE_ENDIAN)
+            FloatArray(pcmLen) { bb.short / 32768.0f }
+        }.getOrNull()
     }
 
-    private suspend fun tryTtsToFile(text: String, language: VoiceLanguage, outFile: File): Boolean {
+    private suspend fun tryTtsToFile(
+        text: String,
+        language: VoiceLanguage,
+        outFile: File,
+        pitch: Float = 1.0f,
+        rate: Float = 1.0f
+    ): Boolean {
         if (text.isBlank()) return false
         val hasTtsService = runCatching {
             context.packageManager
@@ -163,10 +535,9 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                 .isNotEmpty()
         }.getOrDefault(false)
         if (!hasTtsService) {
-            Log.i("FlVoiceEngine", "No system TTS service registered; using procedural ambient/musical audio bed.")
             return false
         }
-        return withTimeoutOrNull(4500L) {
+        return withTimeoutOrNull(3500L) {
             suspendCancellableCoroutine { cont ->
                 var tts: TextToSpeech? = null
                 try {
@@ -188,6 +559,8 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                                 if (cont.isActive) cont.resume(false)
                                 return@TextToSpeech
                             }
+                            tts?.setPitch(pitch.coerceIn(0.65f, 1.5f))
+                            tts?.setSpeechRate(rate.coerceIn(0.75f, 1.35f))
                             val utteranceId = "fl_voice_${System.currentTimeMillis()}"
                             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                 override fun onStart(id: String?) {}
@@ -208,14 +581,14 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                                 if (cont.isActive) cont.resume(false)
                             }
                         } catch (t: Throwable) {
-                            Log.w("FlVoiceEngine", "TTS synthesis callback failed; falling back to ambient mix", t)
+                            Log.w("FlVoiceEngine", "TTS synthesis callback failed", t)
                             runCatching { tts?.shutdown() }
                             if (cont.isActive) cont.resume(false)
                         }
                     }
                     cont.invokeOnCancellation { runCatching { tts?.shutdown() } }
                 } catch (t: Throwable) {
-                    Log.w("FlVoiceEngine", "TTS init failed; falling back to ambient mix", t)
+                    Log.w("FlVoiceEngine", "TTS init failed", t)
                     runCatching { tts?.shutdown() }
                     if (cont.isActive) cont.resume(false)
                 }

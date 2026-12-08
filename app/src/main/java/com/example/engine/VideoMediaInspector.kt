@@ -223,6 +223,7 @@ object VideoMediaInspector {
         val boxInfo = StructuralMp4Codec.inspectMp4Metadata(file)
         if (boxInfo != null) {
             if (!hasVideo) hasVideo = boxInfo.hasVideoTrack
+            if (!hasAudio) hasAudio = boxInfo.hasAudioTrack
             if (width <= 0) width = boxInfo.width
             if (height <= 0) height = boxInfo.height
             if (durationMs <= 0L) durationMs = boxInfo.durationMs

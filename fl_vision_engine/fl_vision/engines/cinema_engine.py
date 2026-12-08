@@ -319,6 +319,7 @@ def inspect_video_quality(
     checkpoint_sha256: str = "",
     mode: str = "text2video",
     engine_kind: str = "neural_micronet_cpu",
+    expected_duration_sec: Optional[float] = None,
 ) -> QualityControlReport:
     """
     Real pre-export Quality Control inspector using ffprobe + ffmpeg frame decoding.
@@ -491,6 +492,15 @@ def inspect_video_quality(
                 f"Verified non-affine temporal motion (non_affine={non_affine_motion_score}, delta={mean_frame_delta})."
             )
 
+    duration_ok = True
+    if expected_duration_sec is not None and expected_duration_sec > 0.0:
+        dur_diff = abs(v_dur - expected_duration_sec)
+        if dur_diff > max(1.5, expected_duration_sec * 0.08):
+            duration_ok = False
+            findings.append(
+                f"Duration mismatch: stream {v_dur:.2f}s vs expected {expected_duration_sec:.2f}s."
+            )
+
     passed = (
         width > 0
         and height > 0
@@ -499,6 +509,7 @@ def inspect_video_quality(
         and flicker_score <= 0.12
         and audio_sync_delta_ms <= 500.0
         and i2v_motion_ok
+        and duration_ok
     )
     if passed and not findings:
         findings.append("All cinematic QC checks passed.")

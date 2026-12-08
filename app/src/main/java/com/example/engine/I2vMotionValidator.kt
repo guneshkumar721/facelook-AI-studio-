@@ -452,4 +452,89 @@ object I2vMotionValidator {
         val avgDiff = mad / max(1, cnt)
         return (1f - avgDiff * 1.4f).coerceIn(0f, 1f)
     }
+
+    data class StoryVisualAudit(
+        val passed: Boolean,
+        val lumaStdDev: Float,
+        val meanEdgeEnergy: Float,
+        val hasMultiRegionStructure: Boolean,
+        val finding: String
+    )
+
+    fun inspectStoryVisualContent(sampledFrames: List<Bitmap>): StoryVisualAudit {
+        if (sampledFrames.isEmpty()) {
+            return StoryVisualAudit(
+                passed = true,
+                lumaStdDev = 0f,
+                meanEdgeEnergy = 0f,
+                hasMultiRegionStructure = false,
+                finding = "No sampled story frames available for visual audit."
+            )
+        }
+        val stds = ArrayList<Float>(sampledFrames.size)
+        val edges = ArrayList<Float>(sampledFrames.size)
+        val bandDiffs = ArrayList<Float>(sampledFrames.size)
+
+        for (bmp in sampledFrames) {
+            val rgb = toNormalizedFloatRgb(bmp, ANALYSIS_W, ANALYSIS_H)
+            var sumL = 0f
+            var sumSqL = 0f
+            var cnt = 0
+            val bandL = FloatArray(3)
+            val bandCnt = IntArray(3)
+            var edgeSum = 0f
+            var edgeCnt = 0
+
+            for (y in 2 until ANALYSIS_H - 4) {
+                val bandIdx = when {
+                    y < ANALYSIS_H * 0.35f -> 0 // sky/backdrop band
+                    y < ANALYSIS_H * 0.72f -> 1 // mid stage/character band
+                    else -> 2 // ground/foreground band
+                }
+                for (x in 2 until ANALYSIS_W - 2) {
+                    val o = (y * ANALYSIS_W + x) * 3
+                    val l = 0.299f * rgb[o] + 0.587f * rgb[o + 1] + 0.114f * rgb[o + 2]
+                    sumL += l
+                    sumSqL += l * l
+                    cnt++
+                    bandL[bandIdx] += l
+                    bandCnt[bandIdx]++
+
+                    val ox = (y * ANALYSIS_W + x + 1) * 3
+                    val oy = ((y + 1) * ANALYSIS_W + x) * 3
+                    val lx = 0.299f * rgb[ox] + 0.587f * rgb[ox + 1] + 0.114f * rgb[ox + 2]
+                    val ly = 0.299f * rgb[oy] + 0.587f * rgb[oy + 1] + 0.114f * rgb[oy + 2]
+                    edgeSum += abs(lx - l) + abs(ly - l)
+                    edgeCnt++
+                }
+            }
+            val meanL = sumL / max(1, cnt)
+            val variance = max(0f, (sumSqL / max(1, cnt)) - meanL * meanL)
+            stds.add(sqrt(variance))
+            edges.add(edgeSum / max(1, edgeCnt))
+
+            val avgSky = bandL[0] / max(1, bandCnt[0])
+            val avgMid = bandL[1] / max(1, bandCnt[1])
+            val avgGround = bandL[2] / max(1, bandCnt[2])
+            bandDiffs.add(max(abs(avgSky - avgMid), abs(avgMid - avgGround)))
+        }
+
+        val meanStd = stds.average().toFloat()
+        val meanEdge = edges.average().toFloat()
+        val meanBandDiff = bandDiffs.average().toFloat()
+        val structured = meanStd >= 0.045f && meanEdge >= 0.018f && meanBandDiff >= 0.015f
+
+        val finding = if (structured) {
+            "Verified multi-plane story & character visuals (std=${String.format("%.3f", meanStd)}, edge=${String.format("%.3f", meanEdge)})."
+        } else {
+            "Detected flat/uniform or abstract placeholder frames (std=${String.format("%.3f", meanStd)}, edge=${String.format("%.3f", meanEdge)})."
+        }
+        return StoryVisualAudit(
+            passed = structured,
+            lumaStdDev = meanStd,
+            meanEdgeEnergy = meanEdge,
+            hasMultiRegionStructure = structured,
+            finding = finding
+        )
+    }
 }

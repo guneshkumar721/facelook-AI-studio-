@@ -205,11 +205,16 @@ fun VideoPlayerScreen(
 
     // Validate real MP4 file/URI on IO without modifying or deleting it
     LaunchedEffect(project.id, project.finalMp4Path, project.updatedAt, reloadNonce) {
+        val sceneFallbackMs = if (project.totalScenes > 0) {
+            project.totalScenes.toLong() * project.sceneDurationSec.coerceAtLeast(4) * 1000L
+        } else {
+            project.targetMinutes * 60_000L
+        }
         val inspected = withContext(Dispatchers.IO) {
             VideoMediaInspector.inspectVideoSource(
                 context = context,
                 pathOrUri = project.finalMp4Path,
-                fallbackDurationMs = project.targetMinutes * 60_000L,
+                fallbackDurationMs = sceneFallbackMs,
                 fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
             )
         }

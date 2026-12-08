@@ -27,6 +27,7 @@ import com.example.data.remote.FlWorkerApi
 import com.example.data.remote.WorkerHealthResponse
 import com.example.data.remote.WorkerStoryboardRequest
 import com.example.engine.FlCinemaEngine
+import com.example.engine.FlDirectorEngine
 import com.example.engine.FlRenderEngine
 import com.example.engine.FlSceneIntelligence
 import com.example.engine.FlVisionCore
@@ -37,6 +38,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 
 class VisionRepository(
@@ -87,19 +90,25 @@ class VisionRepository(
         ambientSound: AmbientSoundPreset = AmbientSoundPreset.MOUNTAIN_WIND
     ): String = withContext(Dispatchers.IO) {
         val projectId = "fl_${UUID.randomUUID().toString().take(8)}"
+        val projectTitle = title.ifBlank { "FaceLook Film ${projectId.takeLast(4)}" }
         val now = System.currentTimeMillis()
-        val (_, bible) = sceneIntelligence.buildCharacterBible(prompt, visualStyle)
-        val scenes = sceneIntelligence.decomposeStoryboard(
+        val (screenplay, scenes) = sceneIntelligence.directAndDecomposeStoryboard(
             projectId = projectId,
+            title = projectTitle,
             prompt = prompt,
             targetMinutes = targetMinutes,
             sceneDurationSec = sceneDurationSec,
             visualStyle = visualStyle,
+            voiceLanguage = voiceLanguage,
             preferredCamera = preferredCamera
         )
+        val projectDir = visionCore.getProjectDir(projectId)
+        FlDirectorEngine.saveScreenplay(projectDir, screenplay)
+        val bible = screenplay.characterBibleSummary()
+
         val project = ProjectEntity(
             id = projectId,
-            title = title.ifBlank { "FaceLook Film ${projectId.takeLast(4)}" },
+            title = projectTitle,
             prompt = prompt.trim(),
             mode = mode.id,
             targetMinutes = targetMinutes,
@@ -130,10 +139,10 @@ class VisionRepository(
         logJob(
             projectId = projectId,
             jobType = "storyboard",
-            computeTarget = "FL-Scene Intelligence",
+            computeTarget = "FL-Director + FL-Scene Intelligence",
             status = "completed",
             progress = 1f,
-            message = "Decomposed ${scenes.size} scenes (${targetMinutes}m @ ${sceneDurationSec}s/scene)"
+            message = "Directed ${screenplay.cast.size} cast & ${scenes.size} scenes (${targetMinutes}m @ ${sceneDurationSec}s/scene, ${screenplay.genre})"
         )
         projectId
     }
@@ -190,6 +199,11 @@ class VisionRepository(
         val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
         val (width, height) = arPreset.dimensionsFor(resPreset.shortSidePx)
         val projectDir = visionCore.getProjectDir(projectId)
+        val screenplay = ensureProjectScreenplay(project, scenes, projectDir)
+        if (project.voiceAudioPath.isNullOrBlank() || !File(project.voiceAudioPath).exists()) {
+            runCatching { generateVoiceAndSubtitles(projectId) }
+        }
+        val speechEnvelope = loadLipSyncEnvelope(projectDir)
 
         val jobId = "job_${UUID.randomUUID().toString().take(8)}"
         val startMs = System.currentTimeMillis()
@@ -199,7 +213,7 @@ class VisionRepository(
                 id = jobId,
                 projectId = projectId,
                 jobType = if (onlySceneId != null) "scene_regen" else "scene_synth",
-                computeTarget = "FL-Tiny Structural Synth (On-Device)",
+                computeTarget = "FL-Tiny 2.5D Character Cinema (On-Device)",
                 status = "running",
                 progress = 0f,
                 logMessage = "Synthesizing ${if (onlySceneId != null) "selected scene" else "${scenes.size} scenes"} at ${width}x$height",
@@ -212,8 +226,12 @@ class VisionRepository(
         var prevTailBitmap: Bitmap? = null
         var failureMsg: String? = null
         try {
+            var runningOffsetSec = 0f
             for (i in scenes.indices) {
                 val sc = scenes[i]
+                val sceneStartOffset = runningOffsetSec
+                runningOffsetSec += sc.durationSec.toFloat()
+
                 if (onlySceneId != null && sc.id != onlySceneId) continue
                 if (onlySceneId == null && sc.status == SceneStatus.COMPLETED.id && !sc.clipPath.isNullOrBlank() && File(sc.clipPath).exists()) {
                     val savedTail = File(qcSampleDir, "${sc.id}_tail.png")
@@ -285,6 +303,7 @@ class VisionRepository(
                 db.sceneDao().updateScene(runningScene)
 
                 val clipFile = File(projectDir, "${sc.id}.mp4")
+                val sceneDir = screenplay.scenes.getOrNull(sc.sceneIndex)
                 var nextTailBitmap: Bitmap? = null
                 try {
                     renderEngine.synthesizeSceneClip(
@@ -318,7 +337,11 @@ class VisionRepository(
                                 samples.forEach { it.recycle() }
                                 Log.w(TAG, "Failed saving QC verification samples: ${e.message}")
                             }
-                        }
+                        },
+                        cast = screenplay.cast,
+                        sceneDirection = sceneDir,
+                        speechEnvelope = speechEnvelope,
+                        sceneStartOffsetSec = sceneStartOffset
                     )
                     if (nextTailBitmap != null) {
                         prevTailBitmap?.recycle()
@@ -427,24 +450,24 @@ class VisionRepository(
         val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
         val projectDir = visionCore.getProjectDir(projectId)
         val lang = VoiceLanguage.fromCode(project.voiceLanguage)
+        val screenplay = ensureProjectScreenplay(project, scenes, projectDir)
 
         try {
-            val srtFile = voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt"))
-            val totalDur = scenes.sumOf { it.durationSec }.coerceIn(2, 30)
-            val script = scenes.take(8).joinToString(". ") { it.subtitleText }
-            val (wavFile, voiceNote) = voiceEngine.synthesizeVoiceOrAmbientWav(
-                scriptText = script,
+            val srtFile = voiceEngine.writeScreenplaySrtFile(screenplay, scenes, File(projectDir, "subtitles.srt"))
+            val mixResult = voiceEngine.synthesizeScreenplayFilmAudio(
+                screenplay = screenplay,
+                scenes = scenes,
                 language = lang,
-                durationSec = totalDur,
                 outWavFile = File(projectDir, "voice_track.wav"),
                 ambientKind = project.ambientSound,
                 musicMood = project.musicMood
             )
+            saveLipSyncEnvelope(projectDir, mixResult.lipSyncEnvelope24Hz)
 
             db.projectDao().upsertProject(
                 project.copy(
                     srtPath = srtFile.absolutePath,
-                    voiceAudioPath = wavFile.absolutePath,
+                    voiceAudioPath = mixResult.wavFile.absolutePath,
                     updatedAt = System.currentTimeMillis()
                 )
             )
@@ -454,10 +477,10 @@ class VisionRepository(
                 computeTarget = "FL-Voice (${lang.label})",
                 status = "completed",
                 progress = 1f,
-                message = "$voiceNote • SRT (${scenes.size} cues)"
+                message = "${mixResult.label} • SRT (${mixResult.spokenDialogueCount} cues)"
             )
-            Log.i(TAG, "Voice & SRT generated for $projectId: $voiceNote")
-            srtFile to voiceNote
+            Log.i(TAG, "Multi-character voice & SRT generated for $projectId: ${mixResult.label}")
+            srtFile to mixResult.label
         } catch (t: Throwable) {
             val errMsg = "Voice/SRT synthesis failed [${t::class.java.simpleName}]: ${t.message ?: "unknown error"}"
             Log.e(TAG, errMsg, t)
@@ -474,7 +497,7 @@ class VisionRepository(
     }
 
     suspend fun renderAndValidateFinalMp4(projectId: String): ExportValidationResult = withContext(Dispatchers.IO) {
-        val project = db.projectDao().getProject(projectId) ?: throw IllegalStateException("Project not found")
+        var project = db.projectDao().getProject(projectId) ?: throw IllegalStateException("Project not found")
         val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
         val clipFiles = scenes.mapNotNull { sc ->
             sc.clipPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 32L }
@@ -490,8 +513,15 @@ class VisionRepository(
         }
 
         val projectDir = visionCore.getProjectDir(projectId)
+        val existingWav = project.voiceAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+        if (existingWav == null) {
+            generateVoiceAndSubtitles(projectId)
+            project = db.projectDao().getProject(projectId) ?: project
+        }
+        val wavFile = project.voiceAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+        val screenplay = ensureProjectScreenplay(project, scenes, projectDir)
         val srtPath = if (project.srtPath.isNullOrBlank()) {
-            voiceEngine.writeSrtFile(scenes, File(projectDir, "subtitles.srt")).absolutePath
+            voiceEngine.writeScreenplaySrtFile(screenplay, scenes, File(projectDir, "subtitles.srt")).absolutePath
         } else {
             project.srtPath
         }
@@ -503,6 +533,7 @@ class VisionRepository(
         val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
         val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project.aspectRatioLabel } ?: AspectRatioPreset.LANDSCAPE_16_9
         val (expW, expH) = arPreset.dimensionsFor(resPreset.shortSidePx)
+        val expectedDurationMs = scenes.sumOf { it.durationSec.toLong() } * 1000L
 
         val isImageToVideo = project.mode == ProjectMode.IMAGE_TO_VIDEO.id || !project.referenceImageUri.isNullOrBlank()
         val refBitmapForQc = project.referenceImageUri?.takeIf { it.isNotBlank() }?.let { uri ->
@@ -514,46 +545,58 @@ class VisionRepository(
                 ?.sortedBy { it.name }
                 ?: emptyList()
         }.let { all ->
-            if (all.size <= 12) all else {
-                val step = maxOf(1, all.size / 12)
-                all.filterIndexed { idx, _ -> idx % step == 0 }.take(12)
+            if (all.size <= 15) all else {
+                val step = maxOf(1, all.size / 15)
+                all.filterIndexed { idx, _ -> idx % step == 0 }.take(15)
             }
         }
         val qcSampleBitmaps = qcSampleFiles.mapNotNull { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
 
         try {
-            val rawValidation = renderEngine.assembleFinalMp4(clipFiles, outMp4, fps = project.fps)
+            val rawValidation = renderEngine.assembleFinalMp4(
+                sceneClipFiles = clipFiles,
+                outputMp4File = outMp4,
+                fps = project.fps,
+                audioWavFile = wavFile
+            )
             val nativeLabel = if (isImageToVideo) {
                 "FL-Tiny Procedural I2V Motion (Non-Neural, 480p)"
             } else {
-                "FL-Tiny 480p Structural Synth (On-Device Procedural Preview)"
+                "FL-Tiny 2.5D Character Cinema (On-Device Non-Neural • 480p)"
             }
             val qcReport = FlCinemaEngine.inspectOnDeviceExport(
                 mp4File = outMp4,
                 expectedWidth = expW,
                 expectedHeight = expH,
                 expectedFps = project.fps,
-                audioWavFile = project.voiceAudioPath?.let { File(it) },
+                audioWavFile = wavFile,
                 isNativeSynthesis = false,
                 nativeModelRes = nativeLabel,
                 referenceBitmap = refBitmapForQc,
                 isImageToVideo = isImageToVideo,
                 preCapturedSamples = qcSampleBitmaps,
-                engineKind = "procedural_non_neural"
+                engineKind = "procedural_non_neural",
+                expectedDurationMs = expectedDurationMs,
+                requireEmbeddedAudio = wavFile != null,
+                castCount = screenplay.cast.size,
+                dialogueCount = screenplay.scenes.sumOf { it.dialogues.size }
             )
             val validation = rawValidation.copy(qcReport = qcReport)
             val containerValid = validation.exists && validation.hasValidMp4Container && validation.sizeBytes > 32L
-            val i2vQcGateOk = !isImageToVideo || qcReport.passed
-            val finalValid = containerValid && i2vQcGateOk
+            val qcPassed = qcReport.passed
+            val finalValid = containerValid && qcPassed
             val nextStatus = if (finalValid) ProjectStatus.COMPLETED else ProjectStatus.FAILED
             val errMsg = when {
                 finalValid -> null
-                !i2vQcGateOk -> qcReport.findings.firstOrNull {
-                    it.contains("Zoom", ignoreCase = true) ||
+                !qcPassed -> qcReport.findings.firstOrNull {
+                    it.contains("Duration mismatch", ignoreCase = true) ||
+                        it.contains("Missing embedded audio", ignoreCase = true) ||
+                        it.contains("placeholder", ignoreCase = true) ||
+                        it.contains("Zoom", ignoreCase = true) ||
                         it.contains("Static", ignoreCase = true) ||
                         it.contains("drifted", ignoreCase = true) ||
                         it.contains("Verify", ignoreCase = true)
-                } ?: qcReport.findings.lastOrNull() ?: "Image-to-Video motion quality verification failed."
+                } ?: qcReport.findings.lastOrNull() ?: "Film quality control verification failed."
                 else -> validation.message
             }
 
@@ -563,6 +606,7 @@ class VisionRepository(
                     completedScenes = scenes.size,
                     finalMp4Path = if (finalValid) outMp4.absolutePath else null,
                     srtPath = srtPath,
+                    voiceAudioPath = wavFile?.absolutePath ?: project.voiceAudioPath,
                     errorMessage = errMsg,
                     qcReportJson = FlCinemaEngine.toJson(qcReport),
                     nativeResolution = qcReport.nativeModelResolution,
@@ -577,11 +621,11 @@ class VisionRepository(
                 computeTarget = if (isImageToVideo) "FL-ImageMotion (Non-Neural) + QC" else "FL-Render + FL-Cinema QC",
                 status = if (finalValid) "completed" else "failed",
                 progress = 1f,
-                message = "${errMsg ?: validation.message} • QC ${if (qcReport.passed) "PASSED" else "FAILED"}"
+                message = "${errMsg ?: validation.message} • Audio=${qcReport.audioPresent} • QC ${if (qcReport.passed) "PASSED" else "FAILED"}"
             )
-            Log.i(TAG, "Final MP4 render finished for $projectId: status=${nextStatus.id} file=${outMp4.name} (${validation.sizeBytes} bytes, nonAffine=${qcReport.nonAffineMotionScore})")
-            if (!i2vQcGateOk) {
-                throw IllegalStateException(errMsg)
+            Log.i(TAG, "Final MP4 render finished for $projectId: status=${nextStatus.id} file=${outMp4.name} (${validation.sizeBytes} bytes, dur=${validation.durationMs}ms, audio=${qcReport.audioPresent})")
+            if (!finalValid) {
+                throw IllegalStateException(errMsg ?: validation.message)
             }
             validation
         } catch (t: Throwable) {
@@ -637,6 +681,9 @@ class VisionRepository(
                 logJob(projectId, "unified_pipeline", "FL-DiT Hardware Gate", "failed", 0f, msg)
                 throw IllegalStateException(msg)
             }
+            // Step 1: Generate AI Director voice track + 24Hz lip-sync envelope + dialogue SRT first
+            generateVoiceAndSubtitles(projectId)
+            // Step 2: Render all storyboard scenes with consistent cast acting, lip-sync, camera angles & dialogue
             val synthStatus = synthesizeScenes(
                 projectId = projectId,
                 shouldCancel = shouldCancel,
@@ -654,7 +701,7 @@ class VisionRepository(
                     ?: "Scene synthesis failed during FL-Tiny encoding; inspect scene cards and job logs."
                 throw IllegalStateException(latestErr)
             }
-            generateVoiceAndSubtitles(projectId)
+            // Step 3: Assemble video + audio into final MP4 & run strict visual/audio/duration QC
             val finalValidation = renderAndValidateFinalMp4(projectId)
             if (!finalValidation.exists || !finalValidation.hasValidMp4Container) {
                 throw IllegalStateException("Final MP4 validation failed: ${finalValidation.message}")
@@ -877,10 +924,15 @@ class VisionRepository(
             val sourcePath = project.finalMp4Path
                 ?.takeIf { it.isNotBlank() }
                 ?: throw IllegalStateException("No generated MP4 is saved for this project.")
+            val fallbackMs = if (project.totalScenes > 0) {
+                project.totalScenes * project.sceneDurationSec.coerceAtLeast(1) * 1000L
+            } else {
+                project.targetMinutes * 60_000L
+            }
             val meta = VideoMediaInspector.inspectVideoSource(
                 context = context,
                 pathOrUri = sourcePath,
-                fallbackDurationMs = project.targetMinutes * 60_000L,
+                fallbackDurationMs = fallbackMs,
                 fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
             )
             if (!meta.isPlayable) {
@@ -912,10 +964,15 @@ class VisionRepository(
     }
 
     fun inspectProjectVideo(project: ProjectEntity): com.example.engine.VideoMediaInspector.VideoFileMetadata {
+        val fallbackMs = if (project.totalScenes > 0) {
+            project.totalScenes * project.sceneDurationSec.coerceAtLeast(1) * 1000L
+        } else {
+            project.targetMinutes * 60_000L
+        }
         return com.example.engine.VideoMediaInspector.inspectVideoSource(
             context = context,
             pathOrUri = project.finalMp4Path,
-            fallbackDurationMs = project.targetMinutes * 60_000L,
+            fallbackDurationMs = fallbackMs,
             fallbackResolution = project.finalEncodedResolution.ifBlank { project.resolutionLabel }
         )
     }
@@ -1181,6 +1238,51 @@ class VisionRepository(
             if (bytes != null && bytes.isNotEmpty() && bytes.size <= 5 * 1024 * 1024) {
                 android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
             } else null
+        }.getOrNull()
+    }
+
+    private fun ensureProjectScreenplay(
+        project: ProjectEntity,
+        scenes: List<SceneEntity>,
+        projectDir: File
+    ): FlDirectorEngine.DirectorScreenplay {
+        FlDirectorEngine.loadScreenplay(projectDir)?.let { existing ->
+            if (existing.scenes.size == scenes.size && existing.cast.isNotEmpty()) {
+                return existing
+            }
+        }
+        val lang = VoiceLanguage.fromCode(project.voiceLanguage)
+        val directed = FlDirectorEngine.directFilm(
+            title = project.title,
+            prompt = project.prompt,
+            sceneCount = maxOf(1, scenes.size),
+            sceneDurations = scenes.map { it.durationSec },
+            visualStyle = project.visualStyle,
+            voiceLanguage = lang,
+            preferredCamera = scenes.firstOrNull()?.let { CameraMotionPreset.fromId(it.cameraMotion) }
+        )
+        FlDirectorEngine.saveScreenplay(projectDir, directed)
+        return directed
+    }
+
+    private fun saveLipSyncEnvelope(projectDir: File, envelope: FloatArray) {
+        runCatching {
+            val dir = File(projectDir, ".qc_samples").apply { mkdirs() }
+            val file = File(dir, "lipsync_24hz.bin")
+            val bb = ByteBuffer.allocate(envelope.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            for (v in envelope) bb.putFloat(v)
+            file.writeBytes(bb.array())
+        }
+    }
+
+    private fun loadLipSyncEnvelope(projectDir: File): FloatArray? {
+        return runCatching {
+            val file = File(File(projectDir, ".qc_samples"), "lipsync_24hz.bin")
+            if (!file.exists() || file.length() < 4L) return@runCatching null
+            val bytes = file.readBytes()
+            val cnt = bytes.size / 4
+            val bb = ByteBuffer.wrap(bytes, 0, cnt * 4).order(ByteOrder.LITTLE_ENDIAN)
+            FloatArray(cnt) { bb.float }
         }.getOrNull()
     }
 
