@@ -91,12 +91,13 @@ class VisionRepository(
     ): String = withContext(Dispatchers.IO) {
         val projectId = "fl_${UUID.randomUUID().toString().take(8)}"
         val projectTitle = title.ifBlank { "FaceLook Film ${projectId.takeLast(4)}" }
+        val resolvedMinutes = sceneIntelligence.resolveRequestedTargetMinutes(prompt, targetMinutes, projectTitle)
         val now = System.currentTimeMillis()
         val (screenplay, scenes) = sceneIntelligence.directAndDecomposeStoryboard(
             projectId = projectId,
             title = projectTitle,
             prompt = prompt,
-            targetMinutes = targetMinutes,
+            targetMinutes = resolvedMinutes,
             sceneDurationSec = sceneDurationSec,
             visualStyle = visualStyle,
             voiceLanguage = voiceLanguage,
@@ -111,7 +112,7 @@ class VisionRepository(
             title = projectTitle,
             prompt = prompt.trim(),
             mode = mode.id,
-            targetMinutes = targetMinutes,
+            targetMinutes = resolvedMinutes,
             sceneDurationSec = sceneDurationSec,
             resolutionLabel = resolution.label,
             aspectRatioLabel = aspectRatio.label,

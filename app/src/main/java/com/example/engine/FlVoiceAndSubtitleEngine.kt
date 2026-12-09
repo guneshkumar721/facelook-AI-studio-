@@ -332,13 +332,14 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
 
         val vibDepth = when (emotion) {
             FlDirectorEngine.ActorEmotion.LOVING -> 0.022
-            FlDirectorEngine.ActorEmotion.SORROW -> 0.018
-            FlDirectorEngine.ActorEmotion.DETERMINED -> 0.008
+            FlDirectorEngine.ActorEmotion.SORROW, FlDirectorEngine.ActorEmotion.PAIN -> 0.020
+            FlDirectorEngine.ActorEmotion.DETERMINED, FlDirectorEngine.ActorEmotion.RAGE, FlDirectorEngine.ActorEmotion.INTENSE -> 0.006
             else -> 0.012
         }
         val pitchCurveSlope = when (emotion) {
             FlDirectorEngine.ActorEmotion.SURPRISED -> 0.16
-            FlDirectorEngine.ActorEmotion.SORROW -> -0.14
+            FlDirectorEngine.ActorEmotion.RAGE -> 0.11
+            FlDirectorEngine.ActorEmotion.SORROW, FlDirectorEngine.ActorEmotion.PAIN -> -0.15
             FlDirectorEngine.ActorEmotion.HOPEFUL -> 0.08
             else -> -0.05
         }
@@ -474,6 +475,42 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                     }
 
                     val sfxSig = when (dir?.sfxCue) {
+                        "motorcycle_rev" -> {
+                            val revPhase = (t % 2.8) / 2.8
+                            val revHz = 66.0 + 58.0 * sin(PI * revPhase)
+                            (0.085 * sin(2.0 * PI * revHz * t) +
+                                0.055 * sin(2.0 * PI * revHz * 2.0 * t) +
+                                0.032 * sin(2.0 * PI * revHz * 3.0 * t)) + white * 0.022
+                        }
+                        "car_chase_roar" -> {
+                            val engHz = 56.0 + 34.0 * sin(2.0 * PI * 0.35 * t)
+                            val engine = 0.09 * sin(2.0 * PI * engHz * t) + 0.045 * sin(2.0 * PI * engHz * 2.0 * t)
+                            val screechMod = (t % 3.4)
+                            val screech = if (screechMod in 1.1..1.55) {
+                                0.045 * sin(2.0 * PI * (1280.0 + 220.0 * sin(30.0 * t)) * t)
+                            } else 0.0
+                            engine + screech + white * 0.024
+                        }
+                        "combat_strike" -> {
+                            val strikePos = t % 1.12
+                            when {
+                                strikePos < 0.09 -> white * 0.085 * (strikePos / 0.09)
+                                strikePos < 0.25 -> {
+                                    val kT = strikePos - 0.09
+                                    val env = 1.0 - (kT / 0.16)
+                                    val fImpact = 115.0 - 70.0 * (kT / 0.16)
+                                    0.18 * env * env * sin(2.0 * PI * fImpact * kT) + white * 0.06 * env
+                                }
+                                else -> 0.0
+                            }
+                        }
+                        "villain_confront" -> {
+                            val pulse = t % 2.2
+                            if (pulse < 0.65) {
+                                val env = 1.0 - (pulse / 0.65)
+                                (0.11 * sin(2.0 * PI * 54.0 * t) + 0.055 * sin(2.0 * PI * 108.0 * t)) * env
+                            } else 0.0
+                        }
                         "heartbeat_swell" -> {
                             val beatPos = (t % 0.85)
                             if (beatPos < 0.12) 0.11 * sin(2.0 * PI * 62.0 * beatPos) * (1.0 - beatPos / 0.12) else 0.0
@@ -483,12 +520,24 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                         else -> 0.0
                     }
 
-                    val musicSig = if (noMusic) 0.0 else {
+                    val isActionMusic = screenplay.genre == "Action Thriller"
+                    val musicSig = if (noMusic) 0.0 else if (isActionMusic) {
+                        val barIdx = ((t / 2.0).toInt()) % chords.size
+                        val chord = chords[barIdx]
+                        val intensity = (dir?.musicIntensity ?: 0.85f).toDouble()
+                        val eighth = (t % 0.25) / 0.25
+                        val pulseEnv = if (eighth < 0.55) 1.0 - (eighth / 0.55) * 0.7 else 0.3
+                        val bassDrive = 0.55 * sin(2.0 * PI * (chord[0] * 0.5) * t) * pulseEnv
+                        val ostinato = 0.25 * sin(2.0 * PI * chord[1] * t) + 0.16 * sin(2.0 * PI * chord[2] * t)
+                        val kickSlot = t % 0.5
+                        val actionKick = if (kickSlot < 0.09) 0.24 * sin(2.0 * PI * 72.0 * kickSlot) * (1.0 - kickSlot / 0.09) else 0.0
+                        (bassDrive + ostinato + actionKick) * 0.11 * intensity
+                    } else {
                         val barIdx = ((t / 4.0).toInt()) % chords.size
                         val chord = chords[barIdx]
                         val intensity = (dir?.musicIntensity ?: 0.6f).toDouble()
                         val swell = 0.65 + 0.35 * sin(2.0 * PI * 0.25 * t)
-                        val pad = chord[0] * 0.0 + (
+                        val pad = (
                             0.42 * sin(2.0 * PI * chord[0] * t) +
                                 0.28 * sin(2.0 * PI * chord[1] * t) +
                                 0.20 * sin(2.0 * PI * chord[2] * t) +
@@ -497,8 +546,8 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
                         pad * 0.095 * intensity * swell
                     }
 
-                    val duck = if (abs(voice) > 0.035) 0.36 else 1.0
-                    val mixed = tanh(voice * 0.90 + (ambientSig + sfxSig + musicSig) * duck)
+                    val duck = if (abs(voice) > 0.035) 0.28 else 1.0
+                    val mixed = tanh(voice * 0.96 + (ambientSig + sfxSig + musicSig) * duck)
                     val pcm = (mixed * Short.MAX_VALUE)
                         .toInt()
                         .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())

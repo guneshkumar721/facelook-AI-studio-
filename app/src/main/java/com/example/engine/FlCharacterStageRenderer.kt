@@ -94,11 +94,12 @@ object FlCharacterStageRenderer {
             sceneStartOffsetSec = sceneStartOffsetSec
         )
 
-        // 1. Compute real camera framing & pan/zoom trajectory based on ShotFraming + CameraMotionPreset
+        // 1. Compute real camera framing, trajectory & combat shake
         val cam = computeCameraTransform(
             w = w,
             h = h,
             progress = progress,
+            globalTimeSec = globalTimeSec,
             direction = direction,
             cast = cast,
             motionPreset = motionPreset,
@@ -110,37 +111,94 @@ object FlCharacterStageRenderer {
 
         // 3. Camera world space transform for architectural set & articulated actors
         canvas.save()
-        canvas.translate(cam.pivotX, cam.pivotY)
+        canvas.translate(cam.pivotX + cam.shakeX, cam.pivotY + cam.shakeY)
         canvas.scale(cam.zoom, cam.zoom)
         canvas.translate(-cam.focusX, -cam.focusY)
 
-        // Architectural set (arches, balustrade, lamps, street wet reflections)
+        // Architectural or action vehicle highway/dockyard set
         drawLocationArchitecture(canvas, w, h, direction, globalTimeSec, colorFilter)
 
-        // Cast members in depth order (focused speaker slightly forward)
         val castMap = cast.associateBy { it.id }
-        val sortedPerformances = direction.performances.sortedBy { perf ->
-            if (perf.characterId == mouthState.activeSpeakerId) 1 else 0
-        }
-        for (perf in sortedPerformances) {
-            val actor = castMap[perf.characterId] ?: continue
-            val isSpeaking = mouthState.activeSpeakerId == actor.id
-            val actorMouthOpen = if (isSpeaking) mouthState.openness else 0f
-            val actorMouthWidth = if (isSpeaking) mouthState.widthMod else 1f
-            drawArticulatedCharacter(
-                canvas = canvas,
-                stageW = w,
-                stageH = h,
-                actor = actor,
-                perf = perf,
-                direction = direction,
-                localTimeSec = localTimeSec,
-                globalTimeSec = globalTimeSec,
-                mouthOpenness = actorMouthOpen,
-                mouthWidthMod = actorMouthWidth,
-                isSpeaking = isSpeaking,
-                colorFilter = colorFilter
-            )
+        val heroActor = castMap["cast_hero"] ?: cast.firstOrNull()
+        val villainActor = castMap["cast_villain"] ?: cast.firstOrNull { it.role == FlDirectorEngine.CastRole.VILLAIN }
+
+        when (direction.sequenceType) {
+            FlDirectorEngine.ActionSequenceType.MOTORCYCLE_ENTRY -> {
+                if (heroActor != null) {
+                    val heroSpeaking = mouthState.activeSpeakerId == heroActor.id
+                    FlVehicleAndFxRenderer.drawMotorcycleSequence(
+                        canvas = canvas,
+                        w = w,
+                        h = h,
+                        progress = progress,
+                        localTimeSec = localTimeSec,
+                        globalTimeSec = globalTimeSec,
+                        hero = heroActor,
+                        isSpeaking = heroSpeaking,
+                        mouthOpenness = if (heroSpeaking) mouthState.openness else 0f,
+                        colorFilter = colorFilter
+                    )
+                }
+            }
+            FlDirectorEngine.ActionSequenceType.CAR_CHASE -> {
+                if (heroActor != null) {
+                    FlVehicleAndFxRenderer.drawCarChaseSequence(
+                        canvas = canvas,
+                        w = w,
+                        h = h,
+                        progress = progress,
+                        globalTimeSec = globalTimeSec,
+                        hero = heroActor,
+                        villain = villainActor,
+                        colorFilter = colorFilter
+                    )
+                }
+            }
+            else -> {
+                // Cast members in depth order (focused speaker or striker slightly forward)
+                val sortedPerformances = direction.performances.sortedBy { perf ->
+                    if (perf.characterId == mouthState.activeSpeakerId) 1 else 0
+                }
+                for (perf in sortedPerformances) {
+                    val actor = castMap[perf.characterId] ?: continue
+                    val isSpeaking = mouthState.activeSpeakerId == actor.id
+                    val actorMouthOpen = if (isSpeaking) mouthState.openness else 0f
+                    val actorMouthWidth = if (isSpeaking) mouthState.widthMod else 1f
+                    drawArticulatedCharacter(
+                        canvas = canvas,
+                        stageW = w,
+                        stageH = h,
+                        actor = actor,
+                        perf = perf,
+                        direction = direction,
+                        localTimeSec = localTimeSec,
+                        globalTimeSec = globalTimeSec,
+                        mouthOpenness = actorMouthOpen,
+                        mouthWidthMod = actorMouthWidth,
+                        isSpeaking = isSpeaking,
+                        colorFilter = colorFilter
+                    )
+                }
+                if (direction.sequenceType == FlDirectorEngine.ActionSequenceType.MELEE_COMBAT) {
+                    val pulse = abs(sin(globalTimeSec * 2.8f))
+                    if (pulse > 0.72f) {
+                        val heroPerf = direction.performances.firstOrNull { it.characterId == "cast_hero" }
+                        val villainPerf = direction.performances.firstOrNull { it.characterId == "cast_villain" }
+                        val midX = if (heroPerf != null && villainPerf != null) {
+                            w * ((heroPerf.stageX + villainPerf.stageX) * 0.5f)
+                        } else w * 0.53f
+                        val impactY = h * (0.44f + 0.08f * sin(globalTimeSec * 3.1f))
+                        FlVehicleAndFxRenderer.drawCombatImpactVfx(
+                            canvas = canvas,
+                            impactX = midX,
+                            impactY = impactY,
+                            scale = h * 0.35f,
+                            impactStrength = ((pulse - 0.72f) / 0.28f).coerceIn(0f, 1f),
+                            globalTimeSec = globalTimeSec
+                        )
+                    }
+                }
+            }
         }
 
         // Foreground atmospheric particles (rain, flower petals, fireflies, valley mist)
@@ -174,13 +232,16 @@ object FlCharacterStageRenderer {
         val focusY: Float,
         val pivotX: Float,
         val pivotY: Float,
-        val panFracX: Float
+        val panFracX: Float,
+        val shakeX: Float = 0f,
+        val shakeY: Float = 0f
     )
 
     private fun computeCameraTransform(
         w: Float,
         h: Float,
         progress: Float,
+        globalTimeSec: Float,
         direction: FlDirectorEngine.SceneDirection,
         cast: List<FlDirectorEngine.CastMember>,
         motionPreset: CameraMotionPreset,
@@ -189,6 +250,7 @@ object FlCharacterStageRenderer {
         val targetSpeakerId = when (direction.shotFraming) {
             FlDirectorEngine.ShotFraming.CLOSE_UP_HERO -> "cast_hero"
             FlDirectorEngine.ShotFraming.CLOSE_UP_HEROINE -> "cast_heroine"
+            FlDirectorEngine.ShotFraming.CLOSE_UP_VILLAIN -> "cast_villain"
             else -> activeSpeakerId ?: direction.performances.firstOrNull()?.characterId ?: "cast_hero"
         }
         val focusPerf = direction.performances.firstOrNull { it.characterId == targetSpeakerId }
@@ -207,6 +269,15 @@ object FlCharacterStageRenderer {
             else -> (ease - 0.5f) * w * 0.03f
         }
 
+        val shakeAmp = when (direction.sequenceType) {
+            FlDirectorEngine.ActionSequenceType.MELEE_COMBAT -> if (abs(sin(globalTimeSec * 2.8f)) > 0.72f) h * 0.018f else h * 0.004f
+            FlDirectorEngine.ActionSequenceType.CAR_CHASE -> h * 0.009f
+            FlDirectorEngine.ActionSequenceType.MOTORCYCLE_ENTRY -> h * 0.007f
+            else -> 0f
+        }
+        val shakeX = shakeAmp * sin(globalTimeSec * 31f)
+        val shakeY = shakeAmp * cos(globalTimeSec * 27f)
+
         return when (direction.shotFraming) {
             FlDirectorEngine.ShotFraming.WIDE_ESTABLISHING -> CameraTransform(
                 zoom = (1.0f + camZoomDelta * 0.6f).coerceIn(0.92f, 1.25f),
@@ -214,7 +285,9 @@ object FlCharacterStageRenderer {
                 focusY = h * 0.52f,
                 pivotX = w * 0.50f,
                 pivotY = h * 0.52f,
-                panFracX = (camPanX / max(1f, w))
+                panFracX = (camPanX / max(1f, w)),
+                shakeX = shakeX,
+                shakeY = shakeY
             )
             FlDirectorEngine.ShotFraming.TWO_SHOT_MEDIUM -> CameraTransform(
                 zoom = (1.28f + camZoomDelta).coerceIn(1.15f, 1.55f),
@@ -222,16 +295,21 @@ object FlCharacterStageRenderer {
                 focusY = h * 0.48f,
                 pivotX = w * 0.50f,
                 pivotY = h * 0.50f,
-                panFracX = (camPanX / max(1f, w))
+                panFracX = (camPanX / max(1f, w)),
+                shakeX = shakeX,
+                shakeY = shakeY
             )
             FlDirectorEngine.ShotFraming.CLOSE_UP_HERO,
-            FlDirectorEngine.ShotFraming.CLOSE_UP_HEROINE -> CameraTransform(
+            FlDirectorEngine.ShotFraming.CLOSE_UP_HEROINE,
+            FlDirectorEngine.ShotFraming.CLOSE_UP_VILLAIN -> CameraTransform(
                 zoom = (1.88f + camZoomDelta * 1.1f).coerceIn(1.75f, 2.30f),
                 focusX = targetX + (ease - 0.5f) * w * 0.015f,
                 focusY = faceTargetY,
                 pivotX = w * 0.50f,
                 pivotY = h * 0.45f,
-                panFracX = (targetX / max(1f, w) - 0.5f)
+                panFracX = (targetX / max(1f, w) - 0.5f),
+                shakeX = shakeX * 0.5f,
+                shakeY = shakeY * 0.5f
             )
             FlDirectorEngine.ShotFraming.OVER_THE_SHOULDER -> CameraTransform(
                 zoom = (1.52f + camZoomDelta * 0.8f).coerceIn(1.38f, 1.78f),
@@ -239,7 +317,9 @@ object FlCharacterStageRenderer {
                 focusY = h * 0.45f,
                 pivotX = w * 0.54f,
                 pivotY = h * 0.47f,
-                panFracX = (targetX / max(1f, w) - 0.5f) * 0.6f
+                panFracX = (targetX / max(1f, w) - 0.5f) * 0.6f,
+                shakeX = shakeX,
+                shakeY = shakeY
             )
             FlDirectorEngine.ShotFraming.TRACKING_WALK -> CameraTransform(
                 zoom = 1.18f,
@@ -247,7 +327,29 @@ object FlCharacterStageRenderer {
                 focusY = h * 0.52f,
                 pivotX = w * 0.50f,
                 pivotY = h * 0.52f,
-                panFracX = (ease - 0.5f) * 0.25f
+                panFracX = (ease - 0.5f) * 0.25f,
+                shakeX = shakeX,
+                shakeY = shakeY
+            )
+            FlDirectorEngine.ShotFraming.DYNAMIC_ACTION_WIDE -> CameraTransform(
+                zoom = (1.12f + 0.06f * sin(progress * PI.toFloat())),
+                focusX = w * 0.50f + camPanX * 0.45f,
+                focusY = h * 0.51f,
+                pivotX = w * 0.50f,
+                pivotY = h * 0.51f,
+                panFracX = (camPanX / max(1f, w)),
+                shakeX = shakeX,
+                shakeY = shakeY
+            )
+            FlDirectorEngine.ShotFraming.VEHICLE_TRACKING -> CameraTransform(
+                zoom = 1.06f,
+                focusX = w * (0.46f + 0.08f * ease),
+                focusY = h * 0.54f,
+                pivotX = w * 0.50f,
+                pivotY = h * 0.54f,
+                panFracX = (ease - 0.5f) * 0.35f,
+                shakeX = shakeX,
+                shakeY = shakeY
             )
             FlDirectorEngine.ShotFraming.LOW_ANGLE_HEROIC -> CameraTransform(
                 zoom = (1.35f + camZoomDelta).coerceIn(1.22f, 1.65f),
@@ -255,7 +357,9 @@ object FlCharacterStageRenderer {
                 focusY = h * 0.42f,
                 pivotX = w * 0.50f,
                 pivotY = h * 0.48f,
-                panFracX = (camPanX / max(1f, w))
+                panFracX = (camPanX / max(1f, w)),
+                shakeX = shakeX,
+                shakeY = shakeY
             )
         }
     }
@@ -357,6 +461,9 @@ object FlCharacterStageRenderer {
         tSec: Float,
         colorFilter: ColorFilter?
     ) {
+        if (FlVehicleAndFxRenderer.drawActionLocationSet(canvas, w, h, direction, tSec, colorFilter)) {
+            return
+        }
         val horizonY = if (direction.shotFraming == FlDirectorEngine.ShotFraming.LOW_ANGLE_HEROIC) h * 0.72f else h * 0.66f
 
         // Distant silhouette mountains / skyline
@@ -514,58 +621,88 @@ object FlCharacterStageRenderer {
             stageH * 0.74f
         }
         val charHeight = when (actor.role) {
+            FlDirectorEngine.CastRole.VILLAIN -> stageH * 0.53f
             FlDirectorEngine.CastRole.HERO -> stageH * 0.50f
             FlDirectorEngine.CastRole.SUPPORTING -> stageH * 0.51f
             FlDirectorEngine.CastRole.HEROINE -> stageH * 0.47f
         }
 
-        // Compute subtle blocking translation if walking
-        val walkOffsetX = if (perf.pose == FlDirectorEngine.ActorPose.WALKING) {
-            val dirSign = if (perf.facingDirection == 0) 1f else perf.facingDirection.toFloat()
-            sin(localTimeSec * 0.45f) * stageW * 0.045f * dirSign
-        } else 0f
+        val isCombatPose = perf.pose == FlDirectorEngine.ActorPose.COMBAT_STANCE ||
+            perf.pose == FlDirectorEngine.ActorPose.STRIKE_PUNCH ||
+            perf.pose == FlDirectorEngine.ActorPose.HIGH_KICK ||
+            perf.pose == FlDirectorEngine.ActorPose.DEFEND_BLOCK ||
+            perf.pose == FlDirectorEngine.ActorPose.HIT_RECOIL
 
-        val cx = stageW * perf.stageX + walkOffsetX
-        val breathOffset = sin(globalTimeSec * 2.2f + actor.name.hashCode()) * (charHeight * 0.006f)
-        val stridePhase = if (perf.pose == FlDirectorEngine.ActorPose.WALKING) sin(globalTimeSec * 5.2f) else 0f
+        val facing = when {
+            perf.facingDirection != 0 -> perf.facingDirection.toFloat()
+            perf.stageX < 0.5f -> 1f
+            else -> -1f
+        }
+
+        // Dynamic horizontal blocking: walking or continuous combat lunge/footwork
+        val actionTranslateX = when {
+            perf.pose == FlDirectorEngine.ActorPose.WALKING -> {
+                sin(localTimeSec * 0.55f) * stageW * 0.045f * facing
+            }
+            perf.pose == FlDirectorEngine.ActorPose.STRIKE_PUNCH || perf.pose == FlDirectorEngine.ActorPose.HIGH_KICK -> {
+                val lunge = abs(sin(globalTimeSec * 2.8f))
+                facing * stageW * (0.045f * lunge)
+            }
+            perf.pose == FlDirectorEngine.ActorPose.HIT_RECOIL -> {
+                val knock = abs(sin(globalTimeSec * 2.8f))
+                -facing * stageW * (0.040f * knock)
+            }
+            isCombatPose -> {
+                sin(globalTimeSec * 3.6f + perf.stageX * 5f) * stageW * 0.018f
+            }
+            else -> 0f
+        }
+
+        val cx = stageW * perf.stageX + actionTranslateX
+        val combatBounce = if (isCombatPose) abs(sin(globalTimeSec * 5.2f + perf.stageX)) * charHeight * 0.018f else 0f
+        val breathOffset = sin(globalTimeSec * 2.2f + actor.name.hashCode()) * (charHeight * 0.006f) - combatBounce
+        val stridePhase = when {
+            perf.pose == FlDirectorEngine.ActorPose.WALKING -> sin(globalTimeSec * 5.2f)
+            isCombatPose -> 0.55f * facing
+            else -> 0f
+        }
 
         val footY = groundY
         val hipY = footY - charHeight * 0.42f + breathOffset
         val shoulderY = footY - charHeight * 0.74f + breathOffset
         val headCenterY = footY - charHeight * 0.875f + breathOffset
         val headRadius = charHeight * 0.095f
-        val shoulderHalfW = charHeight * (if (actor.gender == FlDirectorEngine.Gender.MALE) 0.125f else 0.105f)
-        val hipHalfW = charHeight * (if (actor.gender == FlDirectorEngine.Gender.MALE) 0.088f else 0.096f)
-
-        val facing = when {
-            perf.facingDirection != 0 -> perf.facingDirection.toFloat()
-            cx < stageW * 0.5f -> 1f
-            else -> -1f
+        val shoulderHalfW = charHeight * when (actor.role) {
+            FlDirectorEngine.CastRole.VILLAIN -> 0.140f
+            FlDirectorEngine.CastRole.HERO, FlDirectorEngine.CastRole.SUPPORTING -> 0.128f
+            FlDirectorEngine.CastRole.HEROINE -> 0.106f
         }
+        val hipHalfW = charHeight * (if (actor.gender == FlDirectorEngine.Gender.MALE) 0.090f else 0.096f)
 
-        // Ground contact shadow
-        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(110, 4, 6, 12) }
-        canvas.drawOval(RectF(cx - shoulderHalfW * 1.2f, footY - 5f, cx + shoulderHalfW * 1.2f, footY + 7f), shadowPaint)
+        // Soft ground contact shadow
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(130, 3, 5, 10) }
+        canvas.drawOval(RectF(cx - shoulderHalfW * 1.3f, footY - 5f, cx + shoulderHalfW * 1.3f, footY + 7f), shadowPaint)
 
-        // Back flowing hair & flowing dupatta/scarf for Heroine or scarf character
-        val windWave = sin(globalTimeSec * 2.7f + perf.stageX * 3f) * (charHeight * 0.035f)
-        if (actor.hairStyle == FlDirectorEngine.HairStyle.LONG_FLOWING) {
+        // Back flowing hair & flowing dupatta/scarf/coat tails
+        val windWave = sin(globalTimeSec * 2.7f + perf.stageX * 3f) * (charHeight * (if (isCombatPose) 0.055f else 0.035f))
+        if (actor.hairStyle == FlDirectorEngine.HairStyle.LONG_FLOWING || actor.hairStyle == FlDirectorEngine.HairStyle.TACTICAL_CROP) {
             val hairBackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = actor.hairColor
                 this.colorFilter = colorFilter
             }
+            val hairDrop = if (actor.hairStyle == FlDirectorEngine.HairStyle.LONG_FLOWING) 0.22f else 0.08f
             val backHair = Path().apply {
                 moveTo(cx - headRadius * 0.95f, headCenterY - headRadius * 0.3f)
                 quadTo(
                     cx - headRadius * 1.45f - facing * windWave * 0.4f,
-                    shoulderY + charHeight * 0.10f,
-                    cx - headRadius * 1.10f - facing * windWave * 0.7f,
-                    shoulderY + charHeight * 0.22f
+                    shoulderY + charHeight * (hairDrop * 0.45f),
+                    cx - headRadius * 1.05f - facing * windWave * 0.7f,
+                    shoulderY + charHeight * hairDrop
                 )
-                lineTo(cx + headRadius * 1.05f - facing * windWave * 0.4f, shoulderY + charHeight * 0.20f)
+                lineTo(cx + headRadius * 1.00f - facing * windWave * 0.4f, shoulderY + charHeight * (hairDrop * 0.92f))
                 quadTo(
-                    cx + headRadius * 1.35f,
-                    shoulderY + charHeight * 0.06f,
+                    cx + headRadius * 1.30f,
+                    shoulderY + charHeight * (hairDrop * 0.3f),
                     cx + headRadius * 0.95f,
                     headCenterY - headRadius * 0.3f
                 )
@@ -574,21 +711,26 @@ object FlCharacterStageRenderer {
             canvas.drawPath(backHair, hairBackPaint)
         }
 
-        // Flowing Dupatta / Scarf behind torso
         if (actor.outfitStyle == FlDirectorEngine.OutfitStyle.FLOWING_ANARKALI ||
-            actor.outfitStyle == FlDirectorEngine.OutfitStyle.TRENCH_SCARF
+            actor.outfitStyle == FlDirectorEngine.OutfitStyle.TRENCH_SCARF ||
+            actor.outfitStyle == FlDirectorEngine.OutfitStyle.VILLAIN_ARMOR_TRENCH
         ) {
+            val scarfColor = if (actor.outfitStyle == FlDirectorEngine.OutfitStyle.VILLAIN_ARMOR_TRENCH) {
+                darkenColor(actor.primaryOutfitColor, 0.2f)
+            } else {
+                actor.accentClothColor
+            }
             val scarfPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = actor.accentClothColor
+                color = scarfColor
                 alpha = 230
                 this.colorFilter = colorFilter
             }
             val scarfPath = Path().apply {
                 moveTo(cx - shoulderHalfW * facing * 0.8f, shoulderY)
                 quadTo(
-                    cx - facing * (shoulderHalfW * 1.8f + abs(windWave) * 1.1f),
+                    cx - facing * (shoulderHalfW * 1.9f + abs(windWave) * 1.1f),
                     hipY + windWave * 0.4f,
-                    cx - facing * (shoulderHalfW * 2.4f + abs(windWave) * 1.5f),
+                    cx - facing * (shoulderHalfW * 2.5f + abs(windWave) * 1.6f),
                     footY - charHeight * 0.14f + windWave
                 )
                 lineTo(cx - facing * (shoulderHalfW * 1.4f + abs(windWave) * 0.8f), footY - charHeight * 0.16f + windWave)
@@ -598,24 +740,63 @@ object FlCharacterStageRenderer {
             canvas.drawPath(scarfPath, scarfPaint)
         }
 
-        // Legs / Shoes
-        val trouserPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = darkenColor(actor.secondaryOutfitColor, 0.25f)
-            strokeWidth = charHeight * 0.072f
-            strokeCap = Paint.Cap.ROUND
-            this.colorFilter = colorFilter
-        }
-        val shoePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(22, 18, 22) }
-        val leftFootX = cx - hipHalfW * 0.55f + stridePhase * (charHeight * 0.08f)
-        val rightFootX = cx + hipHalfW * 0.55f - stridePhase * (charHeight * 0.08f)
-        canvas.drawLine(cx - hipHalfW * 0.45f, hipY, leftFootX, footY - 4f, trouserPaint)
-        canvas.drawLine(cx + hipHalfW * 0.45f, hipY, rightFootX, footY - 4f, trouserPaint)
-        canvas.drawOval(RectF(leftFootX - 8f, footY - 7f, leftFootX + 10f, footY + 3f), shoePaint)
-        canvas.drawOval(RectF(rightFootX - 8f, footY - 7f, rightFootX + 10f, footY + 3f), shoePaint)
+        // Tapered Articulated Legs (thigh -> knee -> calf -> boots), including High Kick choreography
+        val trouserDark = darkenColor(actor.secondaryOutfitColor, 0.32f)
+        val trouserMid = darkenColor(actor.secondaryOutfitColor, 0.12f)
+        val bootPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(18, 18, 24) }
+        val thighW = charHeight * 0.044f
+        val ankleW = charHeight * 0.025f
 
-        // Torso & Costume (Anarkali flared skirt for heroine, tailored Sherwani/Jacket for hero/supporting)
+        val lHipX = cx - hipHalfW * 0.46f
+        val rHipX = cx + hipHalfW * 0.46f
+        val kickActive = perf.pose == FlDirectorEngine.ActorPose.HIGH_KICK
+        val kickPhase = if (kickActive) abs(sin(globalTimeSec * 3.0f)).coerceIn(0.25f, 1f) else 0f
+
+        val lKneeX = lHipX + stridePhase * (charHeight * 0.04f)
+        val lKneeY = (hipY + footY) * 0.5f
+        val lFootX = cx - hipHalfW * 0.56f + stridePhase * (charHeight * 0.08f)
+        val lFootY = footY - 4f
+
+        val (rKneeX, rKneeY, rFootX, rFootY) = if (kickActive && facing >= 0) {
+            val targetFootX = cx + facing * (charHeight * (0.20f + 0.18f * kickPhase))
+            val targetFootY = hipY - charHeight * (0.04f + 0.14f * kickPhase)
+            floatArrayOf((rHipX + targetFootX) * 0.5f, (hipY + targetFootY) * 0.48f, targetFootX, targetFootY)
+        } else if (kickActive && facing < 0) {
+            floatArrayOf(rHipX, (hipY + footY) * 0.5f, cx + hipHalfW * 0.56f, footY - 4f)
+        } else {
+            val rkX = rHipX - stridePhase * (charHeight * 0.04f)
+            val rfX = cx + hipHalfW * 0.56f - stridePhase * (charHeight * 0.08f)
+            floatArrayOf(rkX, (hipY + footY) * 0.5f, rfX, footY - 4f)
+        }
+
+        val (effLKneeX, effLKneeY, effLFootX, effLFootY) = if (kickActive && facing < 0) {
+            val targetFootX = cx + facing * (charHeight * (0.20f + 0.18f * kickPhase))
+            val targetFootY = hipY - charHeight * (0.04f + 0.14f * kickPhase)
+            floatArrayOf((lHipX + targetFootX) * 0.5f, (hipY + targetFootY) * 0.48f, targetFootX, targetFootY)
+        } else {
+            floatArrayOf(lKneeX, lKneeY, lFootX, lFootY)
+        }
+
+        drawTaperedLimb(canvas, lHipX, hipY, effLKneeX, effLKneeY, thighW, thighW * 0.78f, trouserMid, trouserDark, colorFilter)
+        drawTaperedLimb(canvas, effLKneeX, effLKneeY, effLFootX, effLFootY, thighW * 0.78f, ankleW, trouserMid, trouserDark, colorFilter)
+        canvas.drawOval(RectF(effLFootX - 8f, effLFootY - 5f, effLFootX + 10f, effLFootY + 5f), bootPaint)
+
+        drawTaperedLimb(canvas, rHipX, hipY, rKneeX, rKneeY, thighW, thighW * 0.78f, trouserMid, trouserDark, colorFilter)
+        drawTaperedLimb(canvas, rKneeX, rKneeY, rFootX, rFootY, thighW * 0.78f, ankleW, trouserMid, trouserDark, colorFilter)
+        canvas.drawOval(RectF(rFootX - 8f, rFootY - 5f, rFootX + 10f, rFootY + 5f), bootPaint)
+
+        // Shaded Multi-Stop Torso Jacket / Coat / Armor
         val outfitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = actor.primaryOutfitColor
+            shader = LinearGradient(
+                cx - shoulderHalfW, shoulderY, cx + shoulderHalfW, hipY,
+                intArrayOf(
+                    lightenColor(actor.primaryOutfitColor, 0.16f),
+                    actor.primaryOutfitColor,
+                    darkenColor(actor.primaryOutfitColor, 0.30f)
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP
+            )
             this.colorFilter = colorFilter
         }
         val torsoPath = Path().apply {
@@ -625,14 +806,21 @@ object FlCharacterStageRenderer {
                 lineTo(cx + hipHalfW * 1.65f, footY - charHeight * 0.11f)
                 lineTo(cx - hipHalfW * 1.65f, footY - charHeight * 0.11f)
             } else {
-                lineTo(cx + hipHalfW, hipY + charHeight * 0.09f)
-                lineTo(cx - hipHalfW, hipY + charHeight * 0.09f)
+                lineTo(cx + hipHalfW * 1.06f, hipY + charHeight * 0.09f)
+                lineTo(cx - hipHalfW * 1.06f, hipY + charHeight * 0.09f)
             }
             close()
         }
         canvas.drawPath(torsoPath, outfitPaint)
 
-        // Inner shirt / collar / embroidery detail
+        // Shoulder rim highlight & jacket collar lapels
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(125, Color.red(actor.accentClothColor), Color.green(actor.accentClothColor), Color.blue(actor.accentClothColor))
+            strokeWidth = max(1.8f, charHeight * 0.012f)
+            style = Paint.Style.STROKE
+        }
+        canvas.drawLine(cx - shoulderHalfW, shoulderY, cx + shoulderHalfW, shoulderY, rimPaint)
+
         val trimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = actor.secondaryOutfitColor
             this.colorFilter = colorFilter
@@ -640,40 +828,40 @@ object FlCharacterStageRenderer {
         val collarPath = Path().apply {
             moveTo(cx - headRadius * 0.48f, shoulderY)
             lineTo(cx + headRadius * 0.48f, shoulderY)
-            lineTo(cx + facing * headRadius * 0.12f, shoulderY + charHeight * 0.13f)
+            lineTo(cx + facing * headRadius * 0.12f, shoulderY + charHeight * 0.14f)
             close()
         }
         canvas.drawPath(collarPath, trimPaint)
 
-        // Gold/cyan border trim on heroine tunic or hero pocket accent
+        // Tactical belt or dress trim
         val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = actor.accentClothColor
-            strokeWidth = 2.5f
+            strokeWidth = 2.6f
             style = Paint.Style.STROKE
         }
         if (actor.outfitStyle == FlDirectorEngine.OutfitStyle.FLOWING_ANARKALI) {
             val hemY = footY - charHeight * 0.12f
             canvas.drawLine(cx - hipHalfW * 1.6f, hemY, cx + hipHalfW * 1.6f, hemY, accentPaint)
         } else {
-            canvas.drawLine(
-                cx + facing * shoulderHalfW * 0.25f, shoulderY + charHeight * 0.07f,
-                cx + facing * shoulderHalfW * 0.58f, shoulderY + charHeight * 0.07f,
-                accentPaint
-            )
+            val beltY = hipY - charHeight * 0.02f
+            canvas.drawLine(cx - hipHalfW * 0.96f, beltY, cx + hipHalfW * 0.96f, beltY, Paint().apply {
+                color = Color.rgb(18, 20, 26); strokeWidth = max(3f, charHeight * 0.028f)
+            })
+            canvas.drawRect(cx - 4f, beltY - 3f, cx + 4f, beltY + 3f, Paint().apply { color = actor.accentClothColor })
         }
 
-        // Neck
+        // Neck with jawline cast shadow
         val skinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = actor.skinColor
             this.colorFilter = colorFilter
         }
         val neckShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = darkenColor(actor.skinColor, 0.14f)
+            color = darkenColor(actor.skinColor, 0.22f)
             this.colorFilter = colorFilter
         }
-        canvas.drawRect(cx - headRadius * 0.30f, headCenterY + headRadius * 0.55f, cx + headRadius * 0.30f, shoulderY + 5f, neckShadowPaint)
+        canvas.drawRect(cx - headRadius * 0.31f, headCenterY + headRadius * 0.55f, cx + headRadius * 0.31f, shoulderY + 5f, neckShadowPaint)
 
-        // Articulated Arms & Expressive Gestures
+        // Articulated Shaded Arms & Combat/Expressive Gestures
         drawArticulatedArms(
             canvas = canvas,
             cx = cx,
@@ -709,6 +897,43 @@ object FlCharacterStageRenderer {
         )
     }
 
+    private fun drawTaperedLimb(
+        canvas: Canvas,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        halfW0: Float,
+        halfW1: Float,
+        lightColor: Int,
+        darkColor: Int,
+        colorFilter: ColorFilter?
+    ) {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val nx = -dy / len
+        val ny = dx / len
+        val path = Path().apply {
+            moveTo(x0 + nx * halfW0, y0 + ny * halfW0)
+            lineTo(x1 + nx * halfW1, y1 + ny * halfW1)
+            lineTo(x1 - nx * halfW1, y1 - ny * halfW1)
+            lineTo(x0 - nx * halfW0, y0 - ny * halfW0)
+            close()
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                x0 + nx * halfW0, y0 + ny * halfW0,
+                x0 - nx * halfW0, y0 - ny * halfW0,
+                lightColor, darkColor, Shader.TileMode.CLAMP
+            )
+            this.colorFilter = colorFilter
+        }
+        canvas.drawPath(path, paint)
+        canvas.drawCircle(x0, y0, halfW0, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = lightColor; this.colorFilter = colorFilter })
+        canvas.drawCircle(x1, y1, halfW1, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = darkColor; this.colorFilter = colorFilter })
+    }
+
     private fun drawArticulatedArms(
         canvas: Canvas,
         cx: Float,
@@ -726,12 +951,10 @@ object FlCharacterStageRenderer {
         sleeveColor: Int,
         colorFilter: ColorFilter?
     ) {
-        val armPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = darkenColor(sleeveColor, 0.08f)
-            strokeWidth = charHeight * 0.056f
-            strokeCap = Paint.Cap.ROUND
-            this.colorFilter = colorFilter
-        }
+        val upperW = charHeight * 0.032f
+        val wristW = charHeight * 0.021f
+        val sleeveLight = lightenColor(sleeveColor, 0.10f)
+        val sleeveDark = darkenColor(sleeveColor, 0.24f)
         val handR = charHeight * 0.028f
         val armLen = charHeight * 0.25f
 
@@ -740,9 +963,47 @@ object FlCharacterStageRenderer {
         val shY = shoulderY + charHeight * 0.025f
 
         val talkLift = if (isSpeaking) (0.3f + mouthOpenness * 0.7f) * sin(globalTimeSec * 4.8f) else 0f
+        val punchSnap = abs(sin(globalTimeSec * 2.8f)).coerceIn(0f, 1f)
 
-        // Compute front/rear wrist coordinates driven by Pose + Speaking cadence
         val (lElbowX, lElbowY, lHandX, lHandY, rElbowX, rElbowY, rHandX, rHandY) = when (perf.pose) {
+            FlDirectorEngine.ActorPose.STRIKE_PUNCH -> {
+                val ext = charHeight * (0.14f + 0.18f * punchSnap)
+                if (facing >= 0) {
+                    ArmCoords(
+                        lShX - charHeight * 0.06f, shY + armLen * 0.30f, lShX + charHeight * 0.08f, shY + armLen * 0.18f,
+                        rShX + ext * 0.45f, shY + armLen * 0.05f, rShX + ext, shY - armLen * 0.04f
+                    )
+                } else {
+                    ArmCoords(
+                        lShX - ext * 0.45f, shY + armLen * 0.05f, lShX - ext, shY - armLen * 0.04f,
+                        rShX + charHeight * 0.06f, shY + armLen * 0.30f, rShX - charHeight * 0.08f, shY + armLen * 0.18f
+                    )
+                }
+            }
+            FlDirectorEngine.ActorPose.HIGH_KICK -> ArmCoords(
+                lShX - facing * charHeight * 0.08f, shY + armLen * 0.26f, lShX - facing * charHeight * 0.12f, shY + armLen * 0.05f,
+                rShX + facing * charHeight * 0.06f, shY + armLen * 0.22f, rShX + facing * charHeight * 0.14f, shY + armLen * 0.12f
+            )
+            FlDirectorEngine.ActorPose.DEFEND_BLOCK -> {
+                val guardX = cx + facing * shoulderHalfW * 0.65f
+                ArmCoords(
+                    lShX + facing * charHeight * 0.05f, shY + armLen * 0.24f, guardX, shY - charHeight * 0.04f,
+                    rShX + facing * charHeight * 0.05f, shY + armLen * 0.28f, guardX + facing * charHeight * 0.04f, shY + charHeight * 0.02f
+                )
+            }
+            FlDirectorEngine.ActorPose.COMBAT_STANCE -> {
+                val bob = sin(globalTimeSec * 4.5f) * charHeight * 0.02f
+                ArmCoords(
+                    lShX + facing * charHeight * 0.04f, shY + armLen * 0.36f + bob,
+                    lShX + facing * charHeight * 0.14f, shY + armLen * 0.12f + bob,
+                    rShX + facing * charHeight * 0.06f, shY + armLen * 0.34f - bob,
+                    rShX + facing * charHeight * 0.16f, shY + armLen * 0.06f - bob
+                )
+            }
+            FlDirectorEngine.ActorPose.HIT_RECOIL -> ArmCoords(
+                lShX - facing * charHeight * 0.07f, shY + armLen * 0.28f, lShX - facing * charHeight * 0.14f, shY + armLen * 0.16f,
+                rShX - facing * charHeight * 0.04f, shY + armLen * 0.32f, rShX - facing * charHeight * 0.10f, shY + armLen * 0.24f
+            )
             FlDirectorEngine.ActorPose.HAND_ON_HEART -> {
                 val heartX = cx + facing * shoulderHalfW * 0.15f
                 val heartY = shoulderY + charHeight * 0.11f
@@ -817,13 +1078,12 @@ object FlCharacterStageRenderer {
             )
         }
 
-        // Draw left & right upper + forearm segments + hands
-        canvas.drawLine(lShX, shY, lElbowX, lElbowY, armPaint)
-        canvas.drawLine(lElbowX, lElbowY, lHandX, lHandY, armPaint)
+        drawTaperedLimb(canvas, lShX, shY, lElbowX, lElbowY, upperW, upperW * 0.82f, sleeveLight, sleeveDark, colorFilter)
+        drawTaperedLimb(canvas, lElbowX, lElbowY, lHandX, lHandY, upperW * 0.82f, wristW, sleeveLight, sleeveDark, colorFilter)
         canvas.drawCircle(lHandX, lHandY, handR, skinPaint)
 
-        canvas.drawLine(rShX, shY, rElbowX, rElbowY, armPaint)
-        canvas.drawLine(rElbowX, rElbowY, rHandX, rHandY, armPaint)
+        drawTaperedLimb(canvas, rShX, shY, rElbowX, rElbowY, upperW, upperW * 0.82f, sleeveLight, sleeveDark, colorFilter)
+        drawTaperedLimb(canvas, rElbowX, rElbowY, rHandX, rHandY, upperW * 0.82f, wristW, sleeveLight, sleeveDark, colorFilter)
         canvas.drawCircle(rHandX, rHandY, handR, skinPaint)
     }
 
@@ -856,21 +1116,39 @@ object FlCharacterStageRenderer {
         canvas.drawCircle(cx - headRadius * 0.92f, headCenterY + headRadius * 0.06f, headRadius * 0.22f, earPaint)
         canvas.drawCircle(cx + headRadius * 0.92f, headCenterY + headRadius * 0.06f, headRadius * 0.22f, earPaint)
 
-        // Head skin oval
-        val headRect = RectF(
-            cx - headRadius * 0.88f,
-            headCenterY - headRadius * 1.04f,
-            cx + headRadius * 0.88f,
-            headCenterY + headRadius * 0.98f
-        )
+        // Sculpted Jaw & Cranium Silhouette with Directional Skin Shading
+        val headPath = Path().apply {
+            moveTo(cx - headRadius * 0.86f, headCenterY - headRadius * 0.10f)
+            quadTo(cx - headRadius * 0.88f, headCenterY - headRadius * 1.05f, cx, headCenterY - headRadius * 1.04f)
+            quadTo(cx + headRadius * 0.88f, headCenterY - headRadius * 1.05f, cx + headRadius * 0.86f, headCenterY - headRadius * 0.10f)
+            quadTo(cx + headRadius * 0.80f, headCenterY + headRadius * 0.62f, cx + faceOffsetX * 0.4f, headCenterY + headRadius * 0.98f)
+            quadTo(cx - headRadius * 0.80f, headCenterY + headRadius * 0.62f, cx - headRadius * 0.86f, headCenterY - headRadius * 0.10f)
+            close()
+        }
         val skinPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = actor.skinColor
+            shader = LinearGradient(
+                cx - headRadius * 0.7f, headCenterY - headRadius,
+                cx + headRadius * 0.7f, headCenterY + headRadius,
+                lightenColor(actor.skinColor, 0.08f), darkenColor(actor.skinColor, 0.16f),
+                Shader.TileMode.CLAMP
+            )
             this.colorFilter = colorFilter
         }
-        canvas.drawOval(headRect, skinPaint)
+        canvas.drawPath(headPath, skinPaint)
 
-        // Subtle warm cheek shading when loving/smiling
-        if (emotion == FlDirectorEngine.ActorEmotion.LOVING || emotion == FlDirectorEngine.ActorEmotion.SMILING) {
+        // Subtle warm cheek shading when loving/smiling, or villain cheek scar
+        if (actor.role == FlDirectorEngine.CastRole.VILLAIN) {
+            val scarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(175, 140, 42, 52)
+                strokeWidth = max(1.2f, headRadius * 0.055f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            canvas.drawLine(
+                cx + faceOffsetX + headRadius * 0.25f, headCenterY - headRadius * 0.28f,
+                cx + faceOffsetX + headRadius * 0.48f, headCenterY + headRadius * 0.18f,
+                scarPaint
+            )
+        } else if (emotion == FlDirectorEngine.ActorEmotion.LOVING || emotion == FlDirectorEngine.ActorEmotion.SMILING) {
             val blushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(52, 232, 92, 108) }
             canvas.drawOval(
                 RectF(
@@ -890,21 +1168,29 @@ object FlCharacterStageRenderer {
 
         // Front Hair Silhouette
         val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = actor.hairColor
+            shader = LinearGradient(
+                cx, headCenterY - headRadius * 1.25f, cx, headCenterY,
+                lightenColor(actor.hairColor, 0.14f), actor.hairColor, Shader.TileMode.CLAMP
+            )
             this.colorFilter = colorFilter
         }
         val hairPath = Path().apply {
             moveTo(cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
             quadTo(cx - headRadius * 0.98f, headCenterY - headRadius * 1.24f, cx, headCenterY - headRadius * 1.20f)
             quadTo(cx + headRadius * 0.98f, headCenterY - headRadius * 1.24f, cx + headRadius * 0.94f, headCenterY - headRadius * 0.15f)
-            if (actor.hairStyle == FlDirectorEngine.HairStyle.LONG_FLOWING) {
-                // Soft center/side parted fringe
-                quadTo(cx + headRadius * 0.45f, headCenterY - headRadius * 0.62f, cx, headCenterY - headRadius * 0.72f)
-                quadTo(cx - headRadius * 0.45f, headCenterY - headRadius * 0.62f, cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
-            } else {
-                // Swept wave crown for male hero / crop
-                quadTo(cx + headRadius * 0.35f, headCenterY - headRadius * 0.74f, cx - headRadius * 0.32f, headCenterY - headRadius * 0.56f)
-                quadTo(cx - headRadius * 0.68f, headCenterY - headRadius * 0.52f, cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
+            when (actor.hairStyle) {
+                FlDirectorEngine.HairStyle.LONG_FLOWING, FlDirectorEngine.HairStyle.TACTICAL_CROP -> {
+                    quadTo(cx + headRadius * 0.45f, headCenterY - headRadius * 0.62f, cx, headCenterY - headRadius * 0.72f)
+                    quadTo(cx - headRadius * 0.45f, headCenterY - headRadius * 0.62f, cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
+                }
+                FlDirectorEngine.HairStyle.SLICK_BACK -> {
+                    quadTo(cx + headRadius * 0.50f, headCenterY - headRadius * 0.85f, cx, headCenterY - headRadius * 0.78f)
+                    quadTo(cx - headRadius * 0.50f, headCenterY - headRadius * 0.85f, cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
+                }
+                else -> {
+                    quadTo(cx + headRadius * 0.35f, headCenterY - headRadius * 0.74f, cx - headRadius * 0.32f, headCenterY - headRadius * 0.56f)
+                    quadTo(cx - headRadius * 0.68f, headCenterY - headRadius * 0.52f, cx - headRadius * 0.94f, headCenterY - headRadius * 0.15f)
+                }
             }
             close()
         }
@@ -941,7 +1227,6 @@ object FlCharacterStageRenderer {
                 canvas.drawCircle(ex + irisShift, eyeY, eyeH * 0.85f, irisPaint)
                 canvas.drawCircle(ex + irisShift, eyeY, eyeH * 0.46f, pupilPaint)
                 canvas.drawCircle(ex + irisShift - eyeH * 0.22f, eyeY - eyeH * 0.25f, max(1f, eyeH * 0.22f), glintPaint)
-                // Upper eyelid curve
                 canvas.drawArc(
                     RectF(ex - eyeW, eyeY - eyeH, ex + eyeW, eyeY + eyeH),
                     195f, 150f, false,
@@ -959,13 +1244,15 @@ object FlCharacterStageRenderer {
         }
         val browY = eyeY - headRadius * 0.24f
         val innerTilt = when (emotion) {
-            FlDirectorEngine.ActorEmotion.SORROW -> -headRadius * 0.09f
-            FlDirectorEngine.ActorEmotion.DETERMINED -> headRadius * 0.08f
+            FlDirectorEngine.ActorEmotion.SORROW, FlDirectorEngine.ActorEmotion.PAIN -> -headRadius * 0.10f
+            FlDirectorEngine.ActorEmotion.RAGE, FlDirectorEngine.ActorEmotion.INTENSE -> headRadius * 0.13f
+            FlDirectorEngine.ActorEmotion.DETERMINED, FlDirectorEngine.ActorEmotion.SMIRKING -> headRadius * 0.09f
             FlDirectorEngine.ActorEmotion.SURPRISED -> -headRadius * 0.12f
             else -> -headRadius * 0.02f
         }
         val outerTilt = when (emotion) {
             FlDirectorEngine.ActorEmotion.SURPRISED -> -headRadius * 0.08f
+            FlDirectorEngine.ActorEmotion.RAGE -> -headRadius * 0.05f
             FlDirectorEngine.ActorEmotion.LOVING, FlDirectorEngine.ActorEmotion.SMILING -> -headRadius * 0.03f
             else -> headRadius * 0.02f
         }
@@ -974,13 +1261,26 @@ object FlCharacterStageRenderer {
 
         // Subtle Nose bridge
         val nosePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = darkenColor(actor.skinColor, 0.20f)
+            color = darkenColor(actor.skinColor, 0.22f)
             strokeWidth = max(1.4f, headRadius * 0.065f)
             strokeCap = Paint.Cap.ROUND
             style = Paint.Style.STROKE
         }
         val noseX = cx + faceOffsetX * 1.2f
         canvas.drawLine(noseX, eyeY + headRadius * 0.08f, noseX + facing * headRadius * 0.06f, headCenterY + headRadius * 0.24f, nosePaint)
+
+        // Villain goatee stubble contour
+        if (actor.role == FlDirectorEngine.CastRole.VILLAIN) {
+            val beardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(115, 24, 22, 28)
+            }
+            val goatee = Path().apply {
+                moveTo(cx + faceOffsetX - headRadius * 0.32f, headCenterY + headRadius * 0.62f)
+                quadTo(cx + faceOffsetX, headCenterY + headRadius * 0.98f, cx + faceOffsetX + headRadius * 0.32f, headCenterY + headRadius * 0.62f)
+                close()
+            }
+            canvas.drawPath(goatee, beardPaint)
+        }
 
         // Expressive & Lip-Synced Mouth
         val mouthX = cx + faceOffsetX
@@ -1018,7 +1318,8 @@ object FlCharacterStageRenderer {
                 moveTo(mouthX - mouthHalfW, mouthY)
                 val curveDelta = when (emotion) {
                     FlDirectorEngine.ActorEmotion.SMILING, FlDirectorEngine.ActorEmotion.LOVING, FlDirectorEngine.ActorEmotion.HOPEFUL -> headRadius * 0.13f
-                    FlDirectorEngine.ActorEmotion.SORROW -> -headRadius * 0.10f
+                    FlDirectorEngine.ActorEmotion.SMIRKING -> headRadius * 0.08f
+                    FlDirectorEngine.ActorEmotion.SORROW, FlDirectorEngine.ActorEmotion.PAIN, FlDirectorEngine.ActorEmotion.RAGE -> -headRadius * 0.10f
                     else -> headRadius * 0.03f
                 }
                 quadTo(mouthX, mouthY + curveDelta, mouthX + mouthHalfW, mouthY)
@@ -1150,12 +1451,11 @@ object FlCharacterStageRenderer {
 
         // Timed Spoken Character Dialogue Subtitle Pill
         val activeLine = mouthState.activeLine ?: return
-        val speakerColor = if (activeLine.speakerId == "cast_heroine") {
-            Color.rgb(252, 165, 200)
-        } else if (activeLine.speakerId == "cast_supporting") {
-            Color.rgb(252, 211, 77)
-        } else {
-            Color.rgb(103, 232, 249)
+        val speakerColor = when (activeLine.speakerId) {
+            "cast_heroine" -> Color.rgb(252, 165, 200)
+            "cast_supporting" -> Color.rgb(252, 211, 77)
+            "cast_villain" -> Color.rgb(248, 113, 113)
+            else -> Color.rgb(103, 232, 249)
         }
 
         val subTextSize = (h * 0.036f).coerceIn(8.5f, 19f)
@@ -1222,6 +1522,14 @@ object FlCharacterStageRenderer {
         val r = ((Color.red(argb)) * f).toInt().coerceIn(0, 255)
         val g = ((Color.green(argb)) * f).toInt().coerceIn(0, 255)
         val b = ((Color.blue(argb)) * f).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun lightenColor(argb: Int, factor: Float): Int {
+        val f = factor.coerceIn(0f, 1f)
+        val r = (Color.red(argb) + (255 - Color.red(argb)) * f).toInt().coerceIn(0, 255)
+        val g = (Color.green(argb) + (255 - Color.green(argb)) * f).toInt().coerceIn(0, 255)
+        val b = (Color.blue(argb) + (255 - Color.blue(argb)) * f).toInt().coerceIn(0, 255)
         return Color.rgb(r, g, b)
     }
 }

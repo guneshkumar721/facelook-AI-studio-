@@ -33,6 +33,32 @@ class FlSceneIntelligence {
         return screenplay.anchor to screenplay.characterBibleSummary()
     }
 
+    fun resolveRequestedTargetMinutes(
+        prompt: String,
+        selectedMinutes: Int,
+        title: String = ""
+    ): Int {
+        val safeSelected = selectedMinutes.coerceIn(1, 30)
+        // If user already chose >1m explicitly in UI, respect their choice
+        if (safeSelected > 1) return safeSelected
+        val combined = "$title $prompt".lowercase()
+        val secMatch = Regex("\\b(\\d{2,4})\\s*-?\\s*(?:sec|second|seconds|s)\\b").find(combined)
+        if (secMatch != null) {
+            val secs = secMatch.groupValues[1].toIntOrNull()
+            if (secs != null && secs >= 60) {
+                return ceil(secs / 60.0).toInt().coerceIn(1, 30)
+            }
+        }
+        val minMatch = Regex("\\b(\\d{1,2})\\s*-?\\s*(?:min|minute|minutes|m)\\b").find(combined)
+        if (minMatch != null) {
+            val mins = minMatch.groupValues[1].toIntOrNull()
+            if (mins != null && mins in 2..30) {
+                return mins
+            }
+        }
+        return safeSelected
+    }
+
     fun directAndDecomposeStoryboard(
         projectId: String,
         title: String,
@@ -46,7 +72,7 @@ class FlSceneIntelligence {
         val cleanPrompt = prompt.trim().replace(Regex("\\s+"), " ")
         require(cleanPrompt.isNotEmpty()) { "Prompt cannot be empty." }
         val safeSceneDur = sceneDurationSec.coerceIn(4, 20)
-        val safeMinutes = targetMinutes.coerceIn(1, 30)
+        val safeMinutes = resolveRequestedTargetMinutes(cleanPrompt, targetMinutes, title)
         val totalSeconds = safeMinutes * 60
         val sceneCount = max(1, ceil(totalSeconds.toDouble() / safeSceneDur.toDouble()).toInt())
 

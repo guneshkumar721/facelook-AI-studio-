@@ -62,6 +62,7 @@ import com.example.data.model.VisualStylePreset
 import com.example.data.model.VoiceLanguage
 import com.example.data.remote.WorkerHealthResponse
 import com.example.engine.FlCinemaEngine
+import com.example.engine.FlSceneIntelligence
 import com.example.ui.components.GradientSectionBanner
 import com.example.ui.theme.AmberWarn
 import kotlin.math.ceil
@@ -124,7 +125,9 @@ fun CreateStudioScreen(
     var musicMood by rememberSaveable { mutableStateOf("Ambient Cinema") }
     var cameraMotion by rememberSaveable { mutableStateOf(CameraMotionPreset.DOLLY_MOVEMENT) }
     var referenceImageUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var userPickedDuration by rememberSaveable { mutableStateOf(false) }
     var lockedNotice by remember { mutableStateOf<String?>(null) }
+    val sceneIntel = remember { FlSceneIntelligence() }
 
     val resolutionStates = remember(hardwareCaps, workerHealth) {
         FlCinemaEngine.evaluateResolutionAvailability(hardwareCaps, workerHealth)
@@ -133,6 +136,7 @@ fun CreateStudioScreen(
     LaunchedEffect(initialMode, initialMinutes) {
         mode = initialMode
         targetMinutes = initialMinutes
+        userPickedDuration = initialMinutes > 1
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -198,7 +202,15 @@ fun CreateStudioScreen(
 
                     OutlinedTextField(
                         value = prompt,
-                        onValueChange = { prompt = it },
+                        onValueChange = { updatedPrompt ->
+                            prompt = updatedPrompt
+                            if (!userPickedDuration) {
+                                val parsed = sceneIntel.resolveRequestedTargetMinutes(updatedPrompt, 1, title)
+                                if (parsed != targetMinutes) {
+                                    targetMinutes = parsed
+                                }
+                            }
+                        },
                         label = { Text("Story / Visual Prompt") },
                         placeholder = {
                             Text("Describe characters, environment, lighting, camera movement, and narrative beats...")
@@ -276,22 +288,35 @@ fun CreateStudioScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Project Length: $targetMinutes min ($estimatedScenes scenes @ ${sceneDurationSec}s)",
+                        text = "Project Length: $targetMinutes min (${targetMinutes * 60}s • $estimatedScenes scenes @ ${sceneDurationSec}s)",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf(1, 5, 10, 15, 20, 30).forEach { mins ->
+                        listOf(1, 2, 3, 5, 10, 15, 20, 30).forEach { mins ->
                             FilterChip(
                                 selected = targetMinutes == mins,
-                                onClick = { targetMinutes = mins },
+                                onClick = {
+                                    targetMinutes = mins
+                                    userPickedDuration = true
+                                },
                                 label = { Text("${mins}m") },
                                 modifier = Modifier.testTag("duration_chip_${mins}m")
                             )
                         }
                     }
+                    Slider(
+                        value = targetMinutes.toFloat(),
+                        onValueChange = {
+                            targetMinutes = it.toInt().coerceIn(1, 30)
+                            userPickedDuration = true
+                        },
+                        valueRange = 1f..30f,
+                        steps = 28,
+                        modifier = Modifier.testTag("project_duration_slider")
+                    )
 
                     Text(
                         text = "Scene Duration: ${sceneDurationSec}s per clip",
