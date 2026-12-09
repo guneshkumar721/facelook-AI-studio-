@@ -68,6 +68,8 @@ import com.example.data.model.ColorGradePreset
 import com.example.data.model.ExportValidationResult
 import com.example.data.model.ProjectStatus
 import com.example.data.model.SceneStatus
+import com.example.data.model.VisualStylePreset
+import com.example.data.remote.WorkerProofResponse
 import com.example.engine.FlCinemaEngine
 import com.example.ui.components.EmptyStudioCard
 import com.example.ui.components.StatusPill
@@ -87,6 +89,8 @@ fun TimelineWorkspaceScreen(
     workerConfigured: Boolean,
     workerJobState: com.example.data.remote.WorkerJobStatusResponse?,
     lastValidation: ExportValidationResult?,
+    photorealisticProof: WorkerProofResponse? = null,
+    onRunActorProof: (String) -> Unit = {},
     onStartUnified: (String) -> Unit,
     onStartOrResume: (String) -> Unit,
     onPause: () -> Unit,
@@ -224,6 +228,60 @@ fun TimelineWorkspaceScreen(
                     )
                 }
 
+                Spacer(Modifier.height(8.dp))
+                val requiresPhotoreal = remember(project.visualStyle, project.prompt) {
+                    VisualStylePreset.requiresPhotorealisticBackend(project.visualStyle, project.prompt)
+                }
+                if (requiresPhotoreal) {
+                    OutlinedButton(
+                        onClick = { onRunActorProof(project.id) },
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth().testTag("timeline_actor_proof_btn")
+                    ) {
+                        Text("Verify Short Photorealistic Actor Proof")
+                    }
+                    if (photorealisticProof != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Actor Proof: ${photorealisticProof.message}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (photorealisticProof.verified) EmeraldReady else CoralError,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onStartOrResume(project.id) },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("synthesize_scenes_btn")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when {
+                                requiresPhotoreal -> "Step: FL-Tiny (Blocked)"
+                                project.completedScenes > 0 && project.completedScenes < project.totalScenes -> "Resume Windows"
+                                else -> "Step: FL-Tiny"
+                            }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onRenderFinalMp4(project.id) },
+                        enabled = !isBusy && project.completedScenes == project.totalScenes && project.totalScenes > 0,
+                        modifier = Modifier.weight(1f).testTag("render_mp4_btn")
+                    ) {
+                        Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Step: Render MP4")
+                    }
+                }
+
                 // Clear Error Diagnostics Panel
                 val activeError = project.errorMessage?.takeIf { it.isNotBlank() }
                     ?: workerJobState?.errorMessage?.takeIf { it.isNotBlank() }
@@ -246,34 +304,11 @@ fun TimelineWorkspaceScreen(
                             Text(
                                 text = activeError,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = CoralError
+                                color = CoralError,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { onStartOrResume(project.id) },
-                        enabled = !isBusy,
-                        modifier = Modifier.weight(1f).testTag("synthesize_scenes_btn")
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (project.completedScenes > 0 && project.completedScenes < project.totalScenes) "Resume Windows" else "Step: FL-Tiny")
-                    }
-                    OutlinedButton(
-                        onClick = { onRenderFinalMp4(project.id) },
-                        enabled = !isBusy && project.completedScenes == project.totalScenes && project.totalScenes > 0,
-                        modifier = Modifier.weight(1f).testTag("render_mp4_btn")
-                    ) {
-                        Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Step: Render MP4")
                     }
                 }
                 if (workerConfigured) {
@@ -535,10 +570,11 @@ fun TimelineWorkspaceScreen(
                                         )
                                     }
                                     val engineLabel = when (activeQc.engineKind) {
+                                        "neural_photorealistic_gpu" -> "Photorealistic Live-Action GPU Diffusion (Wan2.1 / CogVideoX)"
                                         "neural_diffusers_gpu" -> "Neural Diffusion GPU Worker (Diffusers I2V)"
                                         "neural_dit_gpu" -> "Neural FL-DiT 1.0 GPU Worker"
                                         "neural_micronet_cpu" -> "Neural FL-MicroNet 1.0 CPU Prototype (32x32)"
-                                        else -> "Procedural Spatio-Temporal Motion (Non-Neural)"
+                                        else -> "Procedural 2.5D Spatio-Temporal Test (Non-Neural)"
                                     }
                                     Text(
                                         text = "Engine: $engineLabel",

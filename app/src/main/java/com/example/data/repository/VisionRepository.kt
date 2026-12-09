@@ -21,10 +21,13 @@ import com.example.data.model.ProjectMode
 import com.example.data.model.ProjectStatus
 import com.example.data.model.ResolutionPreset
 import com.example.data.model.SceneStatus
+import com.example.data.model.VisualStylePreset
 import com.example.data.model.VoiceLanguage
 import com.example.data.preferences.StudioSettingsRepository
 import com.example.data.remote.FlWorkerApi
 import com.example.data.remote.WorkerHealthResponse
+import com.example.data.remote.WorkerProofRequest
+import com.example.data.remote.WorkerProofResponse
 import com.example.data.remote.WorkerStoryboardRequest
 import com.example.engine.FlCinemaEngine
 import com.example.engine.FlDirectorEngine
@@ -183,6 +186,24 @@ class VisionRepository(
         }
 
         val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+        if (VisualStylePreset.requiresPhotorealisticBackend(project.visualStyle, project.prompt)) {
+            val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(
+                hardwareCaps = visionCore.probeHardware(),
+                workerHealth = null,
+                targetResolution = resPreset
+            )
+            val gateMsg = FlCinemaEngine.buildPhotorealisticBlockedError(readiness, project.visualStyle, resPreset)
+            Log.w(TAG, "Blocked FL-Tiny 2.5D cartoon synth for photorealistic request $projectId: $gateMsg")
+            db.projectDao().upsertProject(
+                project.copy(
+                    status = ProjectStatus.FAILED.id,
+                    errorMessage = gateMsg,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            logJob(projectId, "scene_synth", "Anti-Cartoon Live-Action Gate", "failed", 0f, gateMsg)
+            throw IllegalStateException(gateMsg)
+        }
         if (resPreset.requiresTrainedDit) {
             val gateMsg = "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
                 "On-device FL-Tiny Synth supports up to 480p SD only."
@@ -672,9 +693,20 @@ class VisionRepository(
             )
         }
 
-        Log.i(TAG, "Starting local FL-Tiny unified pipeline for projectId=$projectId (${project.totalScenes} scenes @ ${project.resolutionLabel})")
+        Log.i(TAG, "Starting local pipeline check for projectId=$projectId (${project.totalScenes} scenes @ ${project.resolutionLabel})")
         runCatching {
             val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+            if (VisualStylePreset.requiresPhotorealisticBackend(project.visualStyle, project.prompt)) {
+                val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(
+                    hardwareCaps = visionCore.probeHardware(),
+                    workerHealth = null,
+                    targetResolution = resPreset
+                )
+                val msg = FlCinemaEngine.buildPhotorealisticBlockedError(readiness, project.visualStyle, resPreset)
+                db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = msg, updatedAt = System.currentTimeMillis()))
+                logJob(projectId, "unified_pipeline", "Photorealistic Live-Action Gate", "failed", 0f, msg)
+                throw IllegalStateException(msg)
+            }
             if (resPreset.requiresTrainedDit) {
                 val msg = "${resPreset.label} requires trained FL-DiT 1.0 + GPU worker (${resPreset.minGpuVramMb} MB VRAM). " +
                     "Configure your Self-Hosted GPU Worker in Engine Lab or switch to 480p SD preview."
@@ -745,6 +777,16 @@ class VisionRepository(
                 throw IllegalStateException("Worker has no trained neural checkpoint loaded.")
             }
             val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
+            val requiresPhotoreal = VisualStylePreset.requiresPhotorealisticBackend(project.visualStyle, project.prompt)
+            if (requiresPhotoreal) {
+                val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(visionCore.probeHardware(), health, resPreset)
+                if (!readiness.ready) {
+                    val msg = FlCinemaEngine.buildPhotorealisticBlockedError(readiness, project.visualStyle, resPreset)
+                    db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = msg, updatedAt = System.currentTimeMillis()))
+                    logJob(project.id, "unified_pipeline", "Worker Photorealistic Gate", "failed", 0f, msg)
+                    throw IllegalStateException(msg)
+                }
+            }
             if (!FlCinemaEngine.isResolutionAllowed(resPreset, visionCore.probeHardware(), health)) {
                 val msg = "${resPreset.label} locked on worker (${health.capabilities.deviceName}). " +
                     "Requires trained FL-DiT 1.0 + GPU (${resPreset.minGpuVramMb} MB VRAM)."
@@ -759,6 +801,27 @@ class VisionRepository(
                 api.resumeJob(bearer, existingJobId)
             } else {
                 val refB64 = readReferenceImageBase64(project.referenceImageUri)
+                if (requiresPhotoreal) {
+                    val proof = api.runPhotorealisticProof(
+                        bearerToken = bearer,
+                        request = WorkerProofRequest(
+                            projectId = project.id,
+                            prompt = project.prompt,
+                            visualStyle = project.visualStyle,
+                            width = reqWidth,
+                            height = reqHeight,
+                            fps = project.fps,
+                            referenceImageBase64 = refB64
+                        )
+                    )
+                    if (!proof.verified || !proof.isPhotorealistic) {
+                        val proofErr = "Short Human-Actor Visual Proof FAILED (${proof.backendUsed}): ${proof.message} " +
+                            proof.blockers.joinToString(" | ")
+                        db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = proofErr, updatedAt = System.currentTimeMillis()))
+                        logJob(project.id, "visual_proof", "Photorealistic Actor Proof", "failed", 0f, proofErr)
+                        throw IllegalStateException(proofErr)
+                    }
+                }
                 api.generateUnified(
                     bearerToken = bearer,
                     request = com.example.data.remote.WorkerUnifiedGenerateRequest(
@@ -777,7 +840,9 @@ class VisionRepository(
                         colorGrade = project.colorGrade,
                         ambientKind = project.ambientSound,
                         musicMood = project.musicMood,
-                        referenceImageBase64 = refB64
+                        referenceImageBase64 = refB64,
+                        requirePhotorealistic = requiresPhotoreal,
+                        verifyProofFirst = requiresPhotoreal
                     )
                 )
             }
@@ -993,6 +1058,77 @@ class VisionRepository(
             api.getHealth("Bearer ${current.workerToken}")
         }
     }
+
+    /**
+     * Step-5 Requirement: Short realistic human-actor visual proof BEFORE generating any full movie.
+     * Fails closed with exact hardware/model blockers when no GPU photorealistic diffusion model is available.
+     */
+    suspend fun runPhotorealisticActorProof(projectId: String? = null, promptOverride: String? = null): WorkerProofResponse =
+        withContext(Dispatchers.IO) {
+            val current = settings.settingsFlow.first()
+            val project = projectId?.let { db.projectDao().getProject(it) }
+            val resPreset = ResolutionPreset.fromLabel(project?.resolutionLabel ?: ResolutionPreset.FHD_1080.label)
+            val hardwareCaps = visionCore.probeHardware()
+
+            if (current.workerBaseUrl.isBlank()) {
+                val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, null, resPreset)
+                return@withContext WorkerProofResponse(
+                    verified = false,
+                    isPhotorealistic = false,
+                    backendUsed = readiness.activeBackend,
+                    nativeResolution = "0x0",
+                    frameCount = 0,
+                    textureDetailScore = 0f,
+                    blockers = readiness.blockers,
+                    message = FlCinemaEngine.buildPhotorealisticBlockedError(
+                        readiness,
+                        project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                        resPreset
+                    )
+                )
+            }
+
+            val bearer = "Bearer ${current.workerToken}"
+            val api = FlWorkerApi.create(current.workerBaseUrl)
+            val healthResult = runCatching { api.getHealth(bearer) }
+            val health = healthResult.getOrNull()
+            val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, health, resPreset)
+            if (health == null || !readiness.ready) {
+                val extraErr = healthResult.exceptionOrNull()?.let { "Worker connection failed (${current.workerBaseUrl}): ${it.message ?: it::class.java.simpleName}" }
+                val mergedBlockers = listOfNotNull(extraErr) + readiness.blockers
+                val msg = FlCinemaEngine.buildPhotorealisticBlockedError(
+                    readiness.copy(blockers = mergedBlockers),
+                    project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                    resPreset
+                )
+                return@withContext WorkerProofResponse(
+                    verified = false,
+                    isPhotorealistic = false,
+                    backendUsed = readiness.activeBackend,
+                    nativeResolution = "0x0",
+                    frameCount = 0,
+                    textureDetailScore = 0f,
+                    blockers = mergedBlockers,
+                    message = msg
+                )
+            }
+
+            val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project?.aspectRatioLabel }
+                ?: AspectRatioPreset.LANDSCAPE_16_9
+            val (reqW, reqH) = arPreset.dimensionsFor(resPreset.shortSidePx)
+            api.runPhotorealisticProof(
+                bearerToken = bearer,
+                request = WorkerProofRequest(
+                    projectId = project?.id ?: "proof_${UUID.randomUUID().toString().take(6)}",
+                    prompt = (promptOverride ?: project?.prompt ?: "Photorealistic Bollywood actor speaking expressively in rain-lit Mumbai street.").take(1000),
+                    visualStyle = project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                    width = reqW,
+                    height = reqH,
+                    fps = project?.fps ?: 24,
+                    referenceImageBase64 = readReferenceImageBase64(project?.referenceImageUri)
+                )
+            )
+        }
 
     suspend fun runLearnedWorkerGeneration(
         projectId: String,

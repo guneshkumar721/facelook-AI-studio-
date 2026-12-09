@@ -49,6 +49,7 @@ import com.example.data.remote.WorkerHealthResponse
 import com.example.ui.components.GradientSectionBanner
 import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
+import com.example.ui.theme.CoralError
 import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldReady
 
@@ -308,6 +309,26 @@ fun EngineLabScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (workerHealth.neuralI2vReady) EmeraldReady else AmberWarn,
                                         modifier = Modifier.testTag("worker_i2v_status")
+                                    )
+                                    Text(
+                                        text = "Photorealistic Bollywood Live-Action: ${if (workerHealth.photorealisticReady) "READY (${workerHealth.photorealisticBackend})" else "BLOCKED (${workerHealth.photorealisticBackend})"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (workerHealth.photorealisticReady) EmeraldReady else CoralError,
+                                        modifier = Modifier.testTag("worker_photoreal_status")
+                                    )
+                                    workerHealth.photorealisticMissing.forEach { miss ->
+                                        Text(
+                                            text = "• $miss",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AmberWarn
+                                        )
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Photorealistic Live-Action Worker: Not Connected. Run fl_vision_engine on a CUDA GPU host (12–24 GB VRAM) with Wan-AI/Wan2.1-T2V-14B-Diffusers or THUDM/CogVideoX-5b set in FL_PHOTOREAL_T2V_MODEL.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AmberWarn,
+                                        modifier = Modifier.testTag("worker_photoreal_status")
                                     )
                                 }
                             }

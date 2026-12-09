@@ -109,13 +109,61 @@ enum class FpsPreset(val fps: Int, val label: String) {
     }
 }
 
-enum class VisualStylePreset(val label: String) {
-    CINEMATIC_REALISM("Cinematic Realism"),
-    CYBER_NOIR("Cyber Noir"),
-    ANIME_CELL("Stylized Anime"),
-    DOCUMENTARY("Natural Documentary"),
-    RETRO_FILM("35mm Retro Film")
+enum class VisualStylePreset(
+    val label: String,
+    val requiresPhotorealisticBackend: Boolean = false
+) {
+    BOLLYWOOD_LIVE_ACTION("Photorealistic Bollywood Live-Action", requiresPhotorealisticBackend = true),
+    CINEMATIC_REALISM("Cinematic Realism (2.5D Structural Test)", requiresPhotorealisticBackend = false),
+    CYBER_NOIR("Cyber Noir (2.5D Structural Test)", requiresPhotorealisticBackend = false),
+    ANIME_CELL("Stylized Anime (2.5D)", requiresPhotorealisticBackend = false),
+    DOCUMENTARY("Natural Documentary (2.5D Structural Test)", requiresPhotorealisticBackend = false),
+    RETRO_FILM("35mm Retro Film (2.5D Structural Test)", requiresPhotorealisticBackend = false);
+
+    companion object {
+        private val PHOTOREAL_PROMPT_MARKERS = listOf(
+            "photorealistic",
+            "live-action",
+            "live action",
+            "bollywood",
+            "real human",
+            "real actor",
+            "real actors",
+            "not cartoon",
+            "no cartoon",
+            "lifelike human"
+        )
+
+        fun fromLabel(label: String): VisualStylePreset =
+            entries.firstOrNull { it.label.equals(label, ignoreCase = true) || it.name.equals(label, ignoreCase = true) }
+                ?: BOLLYWOOD_LIVE_ACTION
+
+        fun requiresPhotorealisticBackend(visualStyleLabel: String, prompt: String = ""): Boolean {
+            val styleLow = visualStyleLabel.lowercase()
+            if (styleLow.contains("photoreal") ||
+                styleLow.contains("live-action") ||
+                styleLow.contains("live action") ||
+                styleLow.contains("bollywood")
+            ) {
+                return true
+            }
+            val promptLow = prompt.lowercase()
+            return PHOTOREAL_PROMPT_MARKERS.any { promptLow.contains(it) }
+        }
+    }
 }
+
+data class PhotorealisticReadiness(
+    val ready: Boolean,
+    val activeBackend: String,
+    val modelArchitecture: String,
+    val weightsAvailable: Boolean,
+    val gpuAvailable: Boolean,
+    val vramMb: Int,
+    val supports1080pNative: Boolean,
+    val blockers: List<String>,
+    val summary: String
+)
 
 enum class ColorGradePreset(val id: String, val label: String) {
     TEAL_ORANGE("teal_orange", "Teal & Orange"),

@@ -94,7 +94,10 @@ data class WorkerHealthResponse(
     @Json(name = "supported_fps") val supportedFps: List<Int> = listOf(24, 25, 30, 60),
     @Json(name = "active_i2v_engine") val activeI2vEngine: String = "fl-micronet-1.0-cpu",
     @Json(name = "neural_i2v_ready") val neuralI2vReady: Boolean = false,
-    @Json(name = "i2v_backends") val i2vBackends: List<WorkerI2vBackendDto> = emptyList()
+    @Json(name = "i2v_backends") val i2vBackends: List<WorkerI2vBackendDto> = emptyList(),
+    @Json(name = "photorealistic_ready") val photorealisticReady: Boolean = false,
+    @Json(name = "photorealistic_backend") val photorealisticBackend: String = "unavailable",
+    @Json(name = "photorealistic_missing") val photorealisticMissing: List<String> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -161,7 +164,33 @@ data class WorkerUnifiedGenerateRequest(
     @Json(name = "color_grade") val colorGrade: String = "teal_orange",
     @Json(name = "ambient_kind") val ambientKind: String = "mountain_wind",
     @Json(name = "music_mood") val musicMood: String = "ambient_cinema",
+    @Json(name = "reference_image_base64") val referenceImageBase64: String? = null,
+    @Json(name = "require_photorealistic") val requirePhotorealistic: Boolean = false,
+    @Json(name = "verify_proof_first") val verifyProofFirst: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerProofRequest(
+    @Json(name = "project_id") val projectId: String,
+    val prompt: String,
+    @Json(name = "visual_style") val visualStyle: String = "Photorealistic Bollywood Live-Action",
+    val width: Int = 854,
+    val height: Int = 480,
+    val fps: Int = 24,
     @Json(name = "reference_image_base64") val referenceImageBase64: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerProofResponse(
+    val verified: Boolean = false,
+    @Json(name = "is_photorealistic") val isPhotorealistic: Boolean = false,
+    @Json(name = "backend_used") val backendUsed: String = "unavailable",
+    @Json(name = "native_resolution") val nativeResolution: String = "0x0",
+    @Json(name = "frame_count") val frameCount: Int = 0,
+    @Json(name = "texture_detail_score") val textureDetailScore: Float = 0f,
+    @Json(name = "proof_mp4_path") val proofMp4Path: String = "",
+    val blockers: List<String> = emptyList(),
+    val message: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -189,6 +218,12 @@ data class WorkerJobStatusResponse(
 interface FlWorkerApi {
     @GET("api/v1/health")
     suspend fun getHealth(@Header("Authorization") bearerToken: String): WorkerHealthResponse
+
+    @POST("api/v1/proof")
+    suspend fun runPhotorealisticProof(
+        @Header("Authorization") bearerToken: String,
+        @Body request: WorkerProofRequest
+    ): WorkerProofResponse
 
     @POST("api/v1/generate")
     suspend fun generateUnified(

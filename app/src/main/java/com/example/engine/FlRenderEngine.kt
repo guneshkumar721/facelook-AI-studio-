@@ -26,6 +26,7 @@ import com.example.data.local.SceneEntity
 import com.example.data.model.CameraMotionPreset
 import com.example.data.model.ColorGradePreset
 import com.example.data.model.ExportValidationResult
+import com.example.data.model.VisualStylePreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -67,6 +68,12 @@ class FlRenderEngine(private val context: Context) {
         speechEnvelope: FloatArray? = null,
         sceneStartOffsetSec: Float = 0f
     ): File = withContext(Dispatchers.Default) {
+        if (VisualStylePreset.requiresPhotorealisticBackend(visualStyle, scene.visualPrompt)) {
+            throw IllegalStateException(
+                "Blocked FL-Tiny 2.5D procedural cartoon fallback: '$visualStyle' requires a trained photorealistic GPU video-diffusion backend. " +
+                    "FlCharacterStageRenderer will never substitute cartoon actors for live-action Bollywood cinema."
+            )
+        }
         outputClipFile.parentFile?.mkdirs()
         if (outputClipFile.exists()) outputClipFile.delete()
 

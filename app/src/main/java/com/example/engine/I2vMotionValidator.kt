@@ -537,4 +537,80 @@ object I2vMotionValidator {
             finding = finding
         )
     }
+
+    data class PhotorealisticProofAudit(
+        val passed: Boolean,
+        val highFreqTextureScore: Float,
+        val flatFillRatio: Float,
+        val finding: String
+    )
+
+    /**
+     * Inspects native sampled frames to distinguish photographic micro-texture from flat 2D vector/cartoon fills
+     * (continuous pixel runs with near-zero micro-texture noise). Used for pre-movie short actor proof QC.
+     */
+    fun inspectPhotorealisticFrameProof(sampledFrames: List<Bitmap>): PhotorealisticProofAudit {
+        if (sampledFrames.isEmpty()) {
+            return PhotorealisticProofAudit(
+                passed = false,
+                highFreqTextureScore = 0f,
+                flatFillRatio = 1f,
+                finding = "No rendered frames provided for photorealistic human-actor visual proof."
+            )
+        }
+        val hfScores = ArrayList<Float>(sampledFrames.size)
+        val flatRatios = ArrayList<Float>(sampledFrames.size)
+
+        for (bmp in sampledFrames) {
+            val w = min(bmp.width, 160).coerceAtLeast(32)
+            val h = min(bmp.height, 90).coerceAtLeast(18)
+            val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
+            try {
+                val px = IntArray(w * h)
+                scaled.getPixels(px, 0, w, 0, 0, w, h)
+                var hfSum = 0f
+                var flatPixels = 0
+                var count = 0
+                for (y in 1 until h - 1) {
+                    for (x in 1 until w - 1) {
+                        val idx = y * w + x
+                        val c = px[idx]
+                        val r = ((c ushr 16) and 0xFF) / 255f
+                        val g = ((c ushr 8) and 0xFF) / 255f
+                        val b = (c and 0xFF) / 255f
+                        val cR = px[idx + 1]
+                        val cD = px[idx + w]
+                        val dr = abs(r - (((cR ushr 16) and 0xFF) / 255f)) + abs(r - (((cD ushr 16) and 0xFF) / 255f))
+                        val dg = abs(g - (((cR ushr 8) and 0xFF) / 255f)) + abs(g - (((cD ushr 8) and 0xFF) / 255f))
+                        val db = abs(b - ((cR and 0xFF) / 255f)) + abs(b - ((cD and 0xFF) / 255f))
+                        val grad = (dr + dg + db) / 6f
+                        hfSum += grad
+                        if (grad < 0.0045f) flatPixels++
+                        count++
+                    }
+                }
+                hfScores.add(hfSum / max(1, count))
+                flatRatios.add(flatPixels.toFloat() / max(1, count))
+            } finally {
+                if (scaled !== bmp) scaled.recycle()
+            }
+        }
+
+        val meanHf = hfScores.average().toFloat()
+        val meanFlat = flatRatios.average().toFloat()
+        // Photorealistic scenes have natural sensor grain/skin/fabric texture across most pixels;
+        // vector/cartoon canvas renders have large flat/smooth solid-fill regions (high meanFlat).
+        val passed = meanHf >= 0.024f && meanFlat <= 0.58f
+        val finding = if (passed) {
+            "Verified natural photorealistic micro-texture (detail=${String.format("%.4f", meanHf)}, flatFill=${(meanFlat * 100).toInt()}%)."
+        } else {
+            "STOPPED: Frames look stylized/flat/cartoon-like rather than photorealistic (detail=${String.format("%.4f", meanHf)}, flatFill=${(meanFlat * 100).toInt()}%)."
+        }
+        return PhotorealisticProofAudit(
+            passed = passed,
+            highFreqTextureScore = meanHf,
+            flatFillRatio = meanFlat,
+            finding = finding
+        )
+    }
 }

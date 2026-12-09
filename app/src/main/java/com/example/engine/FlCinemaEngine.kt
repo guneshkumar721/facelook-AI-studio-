@@ -6,9 +6,11 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import com.example.data.model.CameraMotionPreset
 import com.example.data.model.HardwareCapabilities
+import com.example.data.model.PhotorealisticReadiness
 import com.example.data.model.QualityControlReport
 import com.example.data.model.ResolutionAvailability
 import com.example.data.model.ResolutionPreset
+import com.example.data.model.VisualStylePreset
 import com.example.data.remote.WorkerHealthResponse
 import com.example.data.remote.WorkerQualityControlDto
 import com.squareup.moshi.Moshi
@@ -60,17 +62,17 @@ object FlCinemaEngine {
                     isNativeSynthesis = workerEntry.supported,
                     reason = workerEntry.reason
                 )
-                hasTrainedDit && workerGpu && workerVram >= preset.minGpuVramMb -> ResolutionAvailability(
+                (hasTrainedDit || workerHealth?.photorealisticReady == true) && workerGpu && workerVram >= preset.minGpuVramMb -> ResolutionAvailability(
                     preset = preset,
                     isSupported = true,
                     isNativeSynthesis = true,
-                    reason = "Native GPU FL-DiT synthesis unlocked (${workerVram} MB VRAM)."
+                    reason = "Native GPU diffusion synthesis unlocked (${workerVram} MB VRAM)."
                 )
                 else -> ResolutionAvailability(
                     preset = preset,
                     isSupported = false,
                     isNativeSynthesis = false,
-                    reason = "Locked: requires trained FL-DiT 1.0 + GPU (${preset.minGpuVramMb} MB VRAM)."
+                    reason = "Locked: requires trained FL-DiT 1.0 or Diffusers GPU worker (${preset.minGpuVramMb} MB VRAM)."
                 )
             }
         }
@@ -84,6 +86,95 @@ object FlCinemaEngine {
         if (!preset.requiresTrainedDit) return true
         return evaluateResolutionAvailability(hardwareCaps, workerHealth)
             .firstOrNull { it.preset == preset }?.isSupported == true
+    }
+
+    /**
+     * Strict fail-closed audit for live-action photorealistic Bollywood cinema:
+     * Never substitutes FL-Tiny 2.5D cartoons or 32x32 FL-MicroNet CPU blurs for realistic human actors.
+     */
+    fun evaluatePhotorealisticReadiness(
+        hardwareCaps: HardwareCapabilities,
+        workerHealth: WorkerHealthResponse?,
+        targetResolution: ResolutionPreset = ResolutionPreset.FHD_1080
+    ): PhotorealisticReadiness {
+        val hasTrainedDit = workerHealth?.trainedModels?.any {
+            it.modelId == "fl-dit-1.0" && it.isTrained
+        } == true
+        val workerGpu = workerHealth?.capabilities?.gpuAvailable == true
+        val workerVram = workerHealth?.capabilities?.vramMb ?: 0
+        val workerPhotorealReady = workerHealth?.photorealisticReady == true && workerGpu
+
+        val supports1080p = workerPhotorealReady &&
+            workerVram >= ResolutionPreset.FHD_1080.minGpuVramMb
+
+        val ready = when {
+            workerHealth == null -> false
+            !workerGpu -> false
+            targetResolution.requiresTrainedDit && workerVram < targetResolution.minGpuVramMb -> false
+            else -> workerPhotorealReady || (hasTrainedDit && workerVram >= targetResolution.minGpuVramMb)
+        }
+
+        val blockers = mutableListOf<String>()
+        if (workerHealth == null) {
+            blockers.add("1. Model & Weights: No trained photorealistic video-diffusion weights loaded (on-device FL-DiT 1.0 & FL-3DVAE are Untrained; FL-Tiny is 2.5D procedural only).")
+            blockers.add("2. GPU & VRAM: Mobile CPU/RAM (${hardwareCaps.totalRamMb} MB) has no CUDA GPU. Native ${targetResolution.label} video diffusion requires >= ${maxOf(targetResolution.minGpuVramMb, 12288)} MB CUDA VRAM.")
+            blockers.add("3. Storage & Host RAM: Open-weights models (Wan2.1-14B / CogVideoX-5B + actor IP-Adapter + lip-sync) require 25-60 GB disk & >= 32 GB worker RAM.")
+            blockers.add("4. Cartoon Fallback Blocked: FlCharacterStageRenderer (2.5D procedural actors) is strictly disabled for Live-Action Bollywood mode.")
+        } else {
+            if (!workerGpu) {
+                blockers.add("GPU missing on worker (${workerHealth.capabilities.deviceName}): photorealistic diffusion requires CUDA VRAM >= ${maxOf(targetResolution.minGpuVramMb, 12288)} MB.")
+            } else if (workerVram < targetResolution.minGpuVramMb) {
+                blockers.add("Insufficient GPU VRAM (${workerVram} MB < ${targetResolution.minGpuVramMb} MB required for ${targetResolution.label}).")
+            }
+            if (!workerPhotorealReady && !hasTrainedDit) {
+                blockers.add("Trained photorealistic model weights missing on worker (active=${workerHealth.photorealisticBackend}). Set FL_PHOTOREAL_T2V_MODEL / FL_DIFFUSERS_I2V_MODEL on a GPU host.")
+            }
+            workerHealth.photorealisticMissing.forEach { missing ->
+                if (blockers.none { it.contains(missing, ignoreCase = true) }) {
+                    blockers.add(missing)
+                }
+            }
+        }
+
+        val backendName = when {
+            workerPhotorealReady -> workerHealth?.photorealisticBackend ?: "GPU Diffusion"
+            hasTrainedDit && workerGpu -> "FL-DiT 1.0 (CUDA ${workerVram} MB)"
+            workerHealth != null -> "Worker CPU Prototype (${workerHealth.activeI2vEngine}) — Not Photorealistic"
+            else -> "On-Device CPU Only (${hardwareCaps.cpuCores} cores) — No Photorealistic Diffusion"
+        }
+
+        val summary = if (ready) {
+            "Photorealistic GPU Backend Ready ($backendName, ${workerVram} MB VRAM)."
+        } else {
+            "BLOCKED — Cannot generate photorealistic Bollywood human actors without GPU + trained video diffusion weights. " +
+                blockers.joinToString(" ")
+        }
+
+        return PhotorealisticReadiness(
+            ready = ready,
+            activeBackend = backendName,
+            modelArchitecture = if (workerPhotorealReady) "External GPU Video Diffusion + Face/Motion Conditioning" else "FL-DiT 1.0 + FL-3DVAE (Untrained Weights)",
+            weightsAvailable = workerPhotorealReady || hasTrainedDit,
+            gpuAvailable = workerGpu,
+            vramMb = workerVram,
+            supports1080pNative = supports1080p,
+            blockers = blockers,
+            summary = summary
+        )
+    }
+
+    fun buildPhotorealisticBlockedError(
+        readiness: PhotorealisticReadiness,
+        visualStyle: String,
+        targetResolution: ResolutionPreset
+    ): String {
+        return buildString {
+            append("STOPPED BEFORE RENDER (Anti-Cartoon Guard): '$visualStyle' @ ${targetResolution.label} requires a verified photorealistic GPU video-diffusion model.\n")
+            append("Active backend: ${readiness.activeBackend}.\n")
+            append("Missing requirements:\n")
+            readiness.blockers.forEach { b -> append("• $b\n") }
+            append("• Zero-budget path: Host `fl_vision_engine` on a free/low-cost CUDA GPU node (Colab T4/L4, Kaggle, or local RTX >=12 GB VRAM) with open-weights Wan2.1/CogVideoX models, or explicitly switch Visual Style to a '2.5D Structural Test' preset for non-photorealistic previewing.")
+        }.trim()
     }
 
     fun warpSlowMotionPhase(frameIdx: Int, totalFrames: Int, camera: CameraMotionPreset): Float {

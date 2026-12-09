@@ -6,6 +6,7 @@ Supports both:
 
 Endpoints:
   GET  /api/v1/health
+  POST /api/v1/proof                     (Short Human-Actor Photorealistic Visual Proof)
   POST /api/v1/generate                  (Unified Single-Prompt Continuous Video Job)
   POST /api/v1/storyboard
   POST /api/v1/projects/submit
@@ -48,6 +49,12 @@ from fl_vision.engines.cinema_engine import (
     inspect_video_quality,
 )
 from fl_vision.engines.diffusers_i2v import generate_diffusers_i2v, probe_diffusers_i2v_status
+from fl_vision.engines.diffusers_cinema import (
+    generate_photorealistic_cinema_clip,
+    inspect_photorealistic_frame_texture,
+    probe_photorealistic_cinema_status,
+    run_short_actor_visual_proof,
+)
 from fl_vision.engines.hd_pipeline import estimate_1080p_budget
 from fl_vision.engines.long_context import FLLongContext
 from fl_vision.engines.long_motion import FLLongMotionPlanner
@@ -59,6 +66,25 @@ from fl_vision.engines.world_memory import FLWorldMemory
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
 MAX_BODY_BYTES = 10 * 1024 * 1024  # 10 MB limit for project + ref image JSON
+PHOTOREALISTIC_KEYWORDS = (
+    "photoreal",
+    "live-action",
+    "live action",
+    "bollywood",
+    "real human",
+    "real actor",
+    "real actors",
+    "lifelike human",
+    "not cartoon",
+    "no cartoon",
+)
+
+
+def _requires_photorealistic_backend(visual_style: str, prompt: str, explicit_flag: bool = False) -> bool:
+    if explicit_flag:
+        return True
+    combined = f"{visual_style} {prompt}".lower()
+    return any(kw in combined for kw in PHOTOREALISTIC_KEYWORDS)
 
 
 def sanitize_id(raw: str) -> str:
@@ -132,13 +158,16 @@ class WorkerRuntimeState:
         records = [r.to_dict() for r in self.ckpt_mgr.load_registry() if r.is_trained]
         has_dit = any(r["model_id"] == "fl-dit-1.0" and r["is_trained"] for r in records)
         diffusers_status = probe_diffusers_i2v_status()
-        if diffusers_status["ready"]:
+        photoreal_status = probe_photorealistic_cinema_status(self.storage_dir)
+        if photoreal_status.ready:
+            active_i2v = photoreal_status.backend_name
+        elif diffusers_status["ready"]:
             active_i2v = f"diffusers_gpu ({diffusers_status['configured_model']})"
         elif has_dit and caps.gpu_available:
             active_i2v = "fl-dit-1.0-gpu"
         else:
             active_i2v = "fl-micronet-1.0-cpu"
-        neural_i2v_ready = bool(diffusers_status["ready"] or (has_dit and caps.gpu_available))
+        neural_i2v_ready = bool(photoreal_status.ready or diffusers_status["ready"] or (has_dit and caps.gpu_available))
         return {
             "status": "ok",
             "engine": "FL-Vision Engine 1.0 (Unified Long-Context & FL-Cinema)",
@@ -151,11 +180,15 @@ class WorkerRuntimeState:
             "budget_1080p_30m": estimate_1080p_budget(1800, 24).to_dict(),
             "active_i2v_engine": active_i2v,
             "neural_i2v_ready": neural_i2v_ready,
+            "photorealistic_ready": photoreal_status.ready,
+            "photorealistic_backend": photoreal_status.backend_name,
+            "photorealistic_missing": photoreal_status.missing_requirements,
+            "photorealistic_spec": photoreal_status.to_dict(),
             "i2v_backends": [
                 {
                     "id": "fl-micronet-1.0-cpu",
                     "ready": self.get_active_learned_checkpoint() is not None,
-                    "reason": "32x32 CPU spatio-temporal prototype (non-affine I2V warping, upscaled preview).",
+                    "reason": "32x32 CPU spatio-temporal prototype (non-photorealistic structural test only).",
                 },
                 {
                     "id": "fl-dit-1.0-gpu",
@@ -169,6 +202,26 @@ class WorkerRuntimeState:
                 },
             ],
         }
+
+    def run_proof(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        pid = sanitize_id(str(body.get("project_id", f"proof_{uuid.uuid4().hex[:8]}")))
+        prompt = str(body.get("prompt", "")).strip() or "Photorealistic Bollywood live-action human actor in cinematic lighting."
+        width = max(64, int(body.get("width", 854)))
+        height = max(64, int(body.get("height", 480)))
+        fps = int(body.get("fps", 24))
+        proj_dir = os.path.join(self.storage_dir, pid)
+        os.makedirs(proj_dir, exist_ok=True)
+        ref_path = self._save_reference_image(proj_dir, body.get("reference_image_base64"))
+        proof_mp4 = os.path.join(proj_dir, "actor_proof.mp4")
+        return run_short_actor_visual_proof(
+            prompt=prompt,
+            out_mp4_path=proof_mp4,
+            width=width,
+            height=height,
+            fps=fps,
+            ref_image_path=ref_path,
+            storage_dir=self.storage_dir,
+        )
 
     def _validate_resolution_gate(self, export_width: int, export_height: int) -> None:
         caps = probe_compute_capabilities(self.storage_dir)
@@ -253,10 +306,6 @@ class WorkerRuntimeState:
         internal checkpointed windows -> FL-MicroNet/FL-DiT + FL-SpatialNet + FL-TemporalNet +
         FL-Continuity Engine + FL-Audio Engine -> seamless MP4 + QC.
         """
-        ckpt_path = self.get_active_learned_checkpoint()
-        if not ckpt_path:
-            raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
-
         pid = sanitize_id(str(body.get("project_id", f"fl_{uuid.uuid4().hex[:8]}")))
         title = str(body.get("title", "FaceLook Continuous Film"))[:120]
         prompt = str(body.get("prompt", "")).strip()
@@ -265,6 +314,22 @@ class WorkerRuntimeState:
 
         mode = str(body.get("mode", "image2video" if body.get("reference_image_base64") else "text2video"))
         visual_style = str(body.get("visual_style", "Cinematic Realism"))
+        require_photorealistic = _requires_photorealistic_backend(
+            visual_style, prompt, bool(body.get("require_photorealistic", False))
+        )
+
+        if require_photorealistic:
+            photoreal_status = probe_photorealistic_cinema_status(self.storage_dir)
+            if not photoreal_status.ready:
+                raise RuntimeError(
+                    "Photorealistic Bollywood live-action cinema blocked (32x32 FL-MicroNet / 2.5D cartoons disabled): "
+                    + " | ".join(photoreal_status.missing_requirements)
+                )
+            ckpt_path = self.get_active_learned_checkpoint() or "diffusers_photorealistic_gpu"
+        else:
+            ckpt_path = self.get_active_learned_checkpoint()
+            if not ckpt_path:
+                raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
 
         res_tier = str(body.get("resolution", "")).lower().strip()
         if res_tier in CINEMATIC_RESOLUTIONS:
@@ -276,7 +341,8 @@ class WorkerRuntimeState:
             export_height = max(64, int(body.get("height", 270)))
 
         # Fail-closed resolution gate BEFORE launching background threads
-        self._validate_resolution_gate(export_width, export_height)
+        if not require_photorealistic:
+            self._validate_resolution_gate(export_width, export_height)
 
         target_minutes = max(1, min(30, int(body.get("target_minutes", 1))))
         total_duration_sec = int(body.get("total_duration_sec", target_minutes * 60))
@@ -352,21 +418,35 @@ class WorkerRuntimeState:
             "unified_mode": True,
             "per_window_duration_cap": int(body.get("per_window_duration_cap", 4)),
             "world_memory_summary": world_state.summary(),
+            "require_photorealistic": require_photorealistic,
         }
         return self.start_job(start_payload)
 
     def start_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
         pid = sanitize_id(str(body.get("project_id", "")))
-        ckpt_path = self.get_active_learned_checkpoint()
-        if not ckpt_path:
-            raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
-
         plan = self.orchestrator.load_storyboard(pid)
+        require_photorealistic = _requires_photorealistic_backend(
+            plan.visual_style, plan.source_prompt, bool(body.get("require_photorealistic", False))
+        )
+        if require_photorealistic:
+            photoreal_status = probe_photorealistic_cinema_status(self.storage_dir)
+            if not photoreal_status.ready:
+                raise RuntimeError(
+                    "Photorealistic Bollywood live-action cinema blocked (32x32 FL-MicroNet / 2.5D cartoons disabled): "
+                    + " | ".join(photoreal_status.missing_requirements)
+                )
+            ckpt_path = photoreal_status.t2v_model or photoreal_status.i2v_model
+        else:
+            ckpt_path = self.get_active_learned_checkpoint()
+            if not ckpt_path:
+                raise RuntimeError("No trained neural checkpoint registered on worker. Run training before learned inference.")
+
         simulate_fail_idx = body.get("simulate_fail_scene_index")
         only_scene_id = body.get("only_scene_id")
         export_width = max(64, int(body.get("width", 480)))
         export_height = max(64, int(body.get("height", 270)))
-        self._validate_resolution_gate(export_width, export_height)
+        if not require_photorealistic:
+            self._validate_resolution_gate(export_width, export_height)
 
         req_fps = int(body.get("fps", 24))
         safe_fps = req_fps if req_fps in SUPPORTED_FPS else 24
@@ -389,7 +469,7 @@ class WorkerRuntimeState:
             "current_window": 0,
             "total_windows": len(plan.scenes),
             "model_checkpoint": os.path.basename(ckpt_path),
-            "native_model_resolution": "32x32",
+            "native_model_resolution": f"{export_width}x{export_height}" if require_photorealistic else "32x32",
             "upscaled_resolution": f"{export_width}x{export_height}",
             "final_encoded_resolution": f"{export_width}x{export_height}",
             "world_memory_summary": str(body.get("world_memory_summary", plan.character_bible)),
@@ -406,6 +486,7 @@ class WorkerRuntimeState:
             "ambient_kind": ambient_kind,
             "music_mood": music_mood,
             "per_window_duration_cap": int(body.get("per_window_duration_cap", 4)),
+            "require_photorealistic": require_photorealistic,
         }
         with self._lock:
             self._jobs[job_id] = job_record
@@ -577,14 +658,34 @@ class WorkerRuntimeState:
                         vec = MotionControlVector(mv[0], mv[1], mv[2], mv[3])
 
                 # Automatic recovery (1 internal retry on transient runtime error)
+                require_photoreal = _requires_photorealistic_backend(
+                    plan.visual_style, plan.source_prompt, bool(rec.get("require_photorealistic", False))
+                )
                 diffusers_status = probe_diffusers_i2v_status()
                 use_diffusers_i2v = bool(plan.mode == "image2video" and ref_path and diffusers_status["ready"])
                 inf_res = None
-                used_engine_kind = "neural_diffusers_gpu" if use_diffusers_i2v else "neural_micronet_cpu"
+                photoreal_info: Optional[Dict[str, Any]] = None
                 last_err: Optional[Exception] = None
                 for attempt in range(2):
                     try:
-                        if use_diffusers_i2v and ref_path:
+                        if require_photoreal:
+                            photoreal_info = generate_photorealistic_cinema_clip(
+                                prompt=sc.visual_prompt,
+                                out_mp4_path=clip_out,
+                                width=width,
+                                height=height,
+                                fps=fps,
+                                duration_sec=win_dur,
+                                ref_image_path=ref_path,
+                                seed=42 + idx,
+                                storage_dir=self.storage_dir,
+                            )
+                            tex = inspect_photorealistic_frame_texture(clip_out)
+                            if not tex["is_photorealistic"]:
+                                raise RuntimeError(f"Window {sc.scene_id} failed photorealistic proof: {tex['reason']}")
+                            if validate_mp4_container(clip_out):
+                                break
+                        elif use_diffusers_i2v and ref_path:
                             generate_diffusers_i2v(
                                 ref_image_path=ref_path,
                                 prompt=sc.visual_prompt,
@@ -623,7 +724,7 @@ class WorkerRuntimeState:
                     except Exception as exc:  # noqa: BLE001
                         last_err = exc
                         sc.retry_count += 1
-                if not validate_mp4_container(clip_out) or (not use_diffusers_i2v and (inf_res is None or not inf_res.mp4_valid)):
+                if not validate_mp4_container(clip_out) or (not require_photoreal and not use_diffusers_i2v and (inf_res is None or not inf_res.mp4_valid)):
                     raise RuntimeError(f"Window {sc.scene_id} failed after retry: {last_err}")
 
                 audio_offset += float(win_dur)
@@ -665,17 +766,29 @@ class WorkerRuntimeState:
                     self.render_engine.concat_scenes_ffmpeg(clip_paths, final_mp4)
                 if not validate_mp4_container(final_mp4):
                     raise RuntimeError("Final assembled MP4 failed validation.")
-                ckpt_sha = self.get_checkpoint_sha(ckpt_path)
+                ckpt_sha = self.get_checkpoint_sha(ckpt_path) if os.path.exists(ckpt_path) else "external-diffusers"
+                require_photoreal_final = _requires_photorealistic_backend(
+                    plan.visual_style, plan.source_prompt, bool(rec.get("require_photorealistic", False))
+                )
                 final_diff_ready = bool(plan.mode == "image2video" and ref_path and probe_diffusers_i2v_status()["ready"])
-                qc_native_w = width if final_diff_ready else 32
-                qc_native_h = height if final_diff_ready else 32
-                qc_engine_kind = "neural_diffusers_gpu" if final_diff_ready else "neural_micronet_cpu"
+                if require_photoreal_final:
+                    qc_native_w = width
+                    qc_native_h = height
+                    qc_engine_kind = "neural_photorealistic_gpu"
+                elif final_diff_ready:
+                    qc_native_w = width
+                    qc_native_h = height
+                    qc_engine_kind = "neural_diffusers_gpu"
+                else:
+                    qc_native_w = 32
+                    qc_native_h = 32
+                    qc_engine_kind = "neural_micronet_cpu"
                 qc = inspect_video_quality(
                     final_mp4,
                     native_width=qc_native_w,
                     native_height=qc_native_h,
                     ref_image_ppm=ref_path,
-                    hardware_used="cuda" if qc_engine_kind == "neural_diffusers_gpu" else "cpu",
+                    hardware_used="cuda" if qc_engine_kind in ("neural_diffusers_gpu", "neural_photorealistic_gpu") else "cpu",
                     checkpoint_sha256=ckpt_sha,
                     mode=plan.mode,
                     engine_kind=qc_engine_kind,
@@ -785,7 +898,10 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                 return
             path = self.path.split("?", 1)[0]
             try:
-                if path == "/api/v1/generate":
+                if path == "/api/v1/proof":
+                    body = self._read_json()
+                    self._send_json(200, state.run_proof(body))
+                elif path == "/api/v1/generate":
                     body = self._read_json()
                     self._send_json(202, state.generate_unified(body))
                 elif path == "/api/v1/storyboard":
@@ -845,6 +961,16 @@ def create_app():
         enforce(request, authorization)
         return state.health_payload()
 
+    @app.post("/api/v1/proof")
+    async def run_proof(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.run_proof(await request.json())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     @app.post("/api/v1/generate")
     async def generate_unified(request: Request, authorization: str = Header(default="")):
         enforce(request, authorization)
@@ -872,6 +998,8 @@ def create_app():
             return state.start_job(await request.json())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request, authorization: str = Header(default="")):

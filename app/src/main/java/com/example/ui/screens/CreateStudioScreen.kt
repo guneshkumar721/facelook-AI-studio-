@@ -61,10 +61,15 @@ import com.example.data.model.ResolutionPreset
 import com.example.data.model.VisualStylePreset
 import com.example.data.model.VoiceLanguage
 import com.example.data.remote.WorkerHealthResponse
+import com.example.data.remote.WorkerProofResponse
 import com.example.engine.FlCinemaEngine
 import com.example.engine.FlSceneIntelligence
 import com.example.ui.components.GradientSectionBanner
+import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
+import com.example.ui.theme.CoralError
+import com.example.ui.theme.CyanPulse
+import com.example.ui.theme.EmeraldReady
 import kotlin.math.ceil
 
 @Composable
@@ -73,7 +78,9 @@ fun CreateStudioScreen(
     initialMinutes: Int,
     hardwareCaps: HardwareCapabilities,
     workerHealth: WorkerHealthResponse?,
+    photorealisticProof: WorkerProofResponse? = null,
     isBusy: Boolean,
+    onRunActorProof: (String) -> Unit = {},
     onGenerateContinuousFilm: (
         title: String,
         prompt: String,
@@ -118,9 +125,9 @@ fun CreateStudioScreen(
     var resolution by rememberSaveable { mutableStateOf(ResolutionPreset.SD_480) }
     var aspectRatio by rememberSaveable { mutableStateOf(AspectRatioPreset.LANDSCAPE_16_9) }
     var fps by rememberSaveable { mutableStateOf(FpsPreset.FPS_24) }
-    var visualStyle by rememberSaveable { mutableStateOf(VisualStylePreset.CINEMATIC_REALISM) }
+    var visualStyle by rememberSaveable { mutableStateOf(VisualStylePreset.BOLLYWOOD_LIVE_ACTION) }
     var colorGrade by rememberSaveable { mutableStateOf(ColorGradePreset.TEAL_ORANGE) }
-    var voiceLanguage by rememberSaveable { mutableStateOf(VoiceLanguage.ENGLISH) }
+    var voiceLanguage by rememberSaveable { mutableStateOf(VoiceLanguage.HINDI) }
     var ambientSound by rememberSaveable { mutableStateOf(AmbientSoundPreset.MOUNTAIN_WIND) }
     var musicMood by rememberSaveable { mutableStateOf("Ambient Cinema") }
     var cameraMotion by rememberSaveable { mutableStateOf(CameraMotionPreset.DOLLY_MOVEMENT) }
@@ -131,6 +138,13 @@ fun CreateStudioScreen(
 
     val resolutionStates = remember(hardwareCaps, workerHealth) {
         FlCinemaEngine.evaluateResolutionAvailability(hardwareCaps, workerHealth)
+    }
+
+    val photorealisticReadiness = remember(hardwareCaps, workerHealth, resolution) {
+        FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, workerHealth, resolution)
+    }
+    val requiresPhotoreal = remember(visualStyle, prompt) {
+        VisualStylePreset.requiresPhotorealisticBackend(visualStyle.label, prompt)
     }
 
     LaunchedEffect(initialMode, initialMinutes) {
@@ -155,9 +169,9 @@ fun CreateStudioScreen(
     ) {
         item {
             GradientSectionBanner(
-                badge = "FL-VISION ENGINE 1.0 • ONE PROMPT → ONE CONTINUOUS FILM",
+                badge = "FL-VISION ENGINE 1.0 • PHOTOREALISTIC CINEMA & HONEST HARDWARE GATES",
                 title = "Unified AI Film Studio",
-                subtitle = "Enter one prompt (+ optional photo), pick up to 30 minutes & 480p–4K tier, and tap Generate. FaceLook handles context, continuity, audio & MP4 assembly automatically.",
+                subtitle = "Photorealistic Bollywood live-action requires an online CUDA GPU Diffusion Worker (Wan2.1 / CogVideoX / trained FL-DiT 1.0). Cartoon fallback is disabled.",
                 modifier = Modifier.widthIn(max = 720.dp)
             )
         }
@@ -275,6 +289,80 @@ fun CreateStudioScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("Attach Reference Image (Optional I2V)")
                         }
+                    }
+                }
+            }
+        }
+
+        item(key = "photorealistic_readiness_item") {
+            val accent = if (photorealisticReadiness.ready) EmeraldReady else CoralError
+            Card(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth()
+                    .testTag("photorealistic_readiness_card"),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Bollywood Live-Action Gate", style = MaterialTheme.typography.titleMedium)
+                        StudioBadge(
+                            text = if (photorealisticReadiness.ready) "GPU READY" else "GPU & WEIGHTS MISSING",
+                            accentColor = accent
+                        )
+                    }
+                    Text(
+                        text = if (photorealisticReadiness.ready) {
+                            "Backend: ${photorealisticReadiness.activeBackend}. Ready to run a 2-second human-actor proof check before full rendering."
+                        } else if (requiresPhotoreal) {
+                            "2.5D/cartoon fallback is BLOCKED for live-action Bollywood mode. Missing hardware/model requirements:"
+                        } else {
+                            "2.5D Structural Test mode selected (non-photorealistic geometry/keyframes only). Switch to Bollywood Live-Action when GPU worker is online."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (photorealisticReadiness.ready) EmeraldReady else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (!photorealisticReadiness.ready) {
+                        photorealisticReadiness.blockers.forEach { blocker ->
+                            Text(
+                                text = "• $blocker",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberWarn
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "actor_proof_check_item") {
+            Card(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onRunActorProof(prompt) },
+                        enabled = !isBusy,
+                        modifier = Modifier.fillMaxWidth().testTag("run_actor_proof_btn")
+                    ) {
+                        Text("Run Short Human-Actor Proof Check First")
+                    }
+                    if (photorealisticProof != null) {
+                        val proofColor = if (photorealisticProof.verified && photorealisticProof.isPhotorealistic) EmeraldReady else CoralError
+                        Text(
+                            text = "Proof Result (${photorealisticProof.backendUsed} • ${photorealisticProof.nativeResolution}): ${photorealisticProof.message}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = proofColor,
+                            maxLines = 4,
+                            modifier = Modifier.testTag("actor_proof_result_card")
+                        )
                     }
                 }
             }
@@ -450,7 +538,8 @@ fun CreateStudioScreen(
                             FilterChip(
                                 selected = visualStyle == st,
                                 onClick = { visualStyle = st },
-                                label = { Text(st.label) }
+                                label = { Text(st.label) },
+                                modifier = Modifier.testTag("style_chip_${st.name.lowercase()}")
                             )
                         }
                     }

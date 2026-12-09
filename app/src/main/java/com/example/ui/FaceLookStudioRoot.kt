@@ -91,6 +91,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
     val workerHealth by viewModel.workerHealth.collectAsStateWithLifecycle()
     val workerJobState by viewModel.workerJobState.collectAsStateWithLifecycle()
     val lastValidation by viewModel.lastExportValidation.collectAsStateWithLifecycle()
+    val photorealisticProof by viewModel.photorealisticProofResult.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
@@ -235,7 +236,9 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 initialMinutes = draftMinutes,
                                 hardwareCaps = hardwareCaps,
                                 workerHealth = workerHealth,
+                                photorealisticProof = photorealisticProof,
                                 isBusy = isBusy,
+                                onRunActorProof = { p -> viewModel.runShortActorVisualProof(promptOverride = p) },
                                 onGenerateContinuousFilm = { title, prompt, mode, mins, scDur, res, ar, style, lang, mood, img, cam, fps, grade, ambient ->
                                     viewModel.createAndAutoGenerateFilm(
                                         title = title,
@@ -287,6 +290,8 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 workerConfigured = settings.workerBaseUrl.isNotBlank(),
                                 workerJobState = workerJobState,
                                 lastValidation = lastValidation,
+                                photorealisticProof = photorealisticProof,
+                                onRunActorProof = { pid -> viewModel.runShortActorVisualProof(projectId = pid) },
                                 onStartUnified = { viewModel.startUnifiedFilm(it) },
                                 onStartOrResume = { viewModel.startOrResumeSynthesis(it) },
                                 onPause = { viewModel.pauseSynthesis() },

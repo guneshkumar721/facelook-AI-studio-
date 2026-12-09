@@ -23,6 +23,7 @@ import com.example.data.model.VisualStylePreset
 import com.example.data.model.VoiceLanguage
 import com.example.data.preferences.StudioSettings
 import com.example.data.remote.WorkerHealthResponse
+import com.example.data.remote.WorkerProofResponse
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -89,6 +90,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _lastExportValidation = MutableStateFlow<ExportValidationResult?>(null)
     val lastExportValidation: StateFlow<ExportValidationResult?> = _lastExportValidation.asStateFlow()
 
+    private val _photorealisticProofResult = MutableStateFlow<WorkerProofResponse?>(null)
+    val photorealisticProofResult: StateFlow<WorkerProofResponse?> = _photorealisticProofResult.asStateFlow()
+
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
@@ -110,6 +114,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearBanner() {
         _statusBanner.value = null
+    }
+
+    fun runShortActorVisualProof(projectId: String? = null, promptOverride: String? = null) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val proof = repo.runPhotorealisticActorProof(projectId, promptOverride)
+                _photorealisticProofResult.value = proof
+                _statusBanner.value = if (proof.verified && proof.isPhotorealistic) {
+                    "Photorealistic Actor Proof PASSED (${proof.nativeResolution})"
+                } else {
+                    proof.message
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "runShortActorVisualProof failed", t)
+                _statusBanner.value = "Actor proof failed: ${t.message ?: t::class.java.simpleName}"
+            } finally {
+                _isBusy.value = false
+            }
+        }
     }
 
     fun refreshTelemetry() {
