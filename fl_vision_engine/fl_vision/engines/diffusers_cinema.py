@@ -63,8 +63,10 @@ class PhotorealisticBackendStatus:
 
 
 def probe_photorealistic_cinema_status(storage_dir: str = ".") -> PhotorealisticBackendStatus:
-    caps = probe_compute_capabilities(storage_dir)
-    usage = shutil.disk_usage(os.path.abspath(storage_dir))
+    abs_storage = os.path.abspath(storage_dir or ".")
+    os.makedirs(abs_storage, exist_ok=True)
+    caps = probe_compute_capabilities(abs_storage)
+    usage = shutil.disk_usage(abs_storage)
     free_disk_gb = round(usage.free / (1024.0 ** 3), 2)
 
     t2v_model = os.environ.get("FL_PHOTOREAL_T2V_MODEL", "").strip()
@@ -250,7 +252,10 @@ def run_short_actor_visual_proof(
     Never substitutes cartoon or CPU fallback renders.
     """
     clamped_duration = max(5, min(10, int(duration_sec)))
-    status = probe_photorealistic_cinema_status(storage_dir)
+    abs_storage = os.path.abspath(storage_dir or ".")
+    os.makedirs(abs_storage, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
+    status = probe_photorealistic_cinema_status(abs_storage)
     if not status.ready:
         return {
             "verified": False,
@@ -531,7 +536,17 @@ def generate_photorealistic_cinema_clip(
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         for idx, frm in enumerate(frames):
-            pil_frm = frm if hasattr(frm, "save") else Image.fromarray(frm)
+            if hasattr(frm, "save"):
+                pil_frm = frm.convert("RGB")
+            else:
+                arr = frm.detach().cpu().numpy() if hasattr(frm, "detach") else frm
+                if getattr(arr, "dtype", None) is not None and arr.dtype.kind == "f":
+                    max_v = float(arr.max()) if getattr(arr, "size", 0) else 1.0
+                    scale = 255.0 if max_v <= 1.05 else 1.0
+                    arr = (arr * scale).clip(0, 255).astype("uint8")
+                elif getattr(arr, "dtype", None) is not None and str(arr.dtype) != "uint8":
+                    arr = arr.clip(0, 255).astype("uint8")
+                pil_frm = Image.fromarray(arr).convert("RGB")
             pil_frm.save(os.path.join(tmp, f"frame_{idx + 1:05d}.png"))
 
         # Preserve full 5-10s temporal duration & avoid duplicate frames:

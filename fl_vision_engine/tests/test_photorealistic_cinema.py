@@ -246,6 +246,85 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
             self.assertEqual(resp.headers.get("Content-Type"), "video/mp4")
             self.assertIn(b"ftypmp42", resp.read())
 
+    def test_colab_step4_creates_missing_dirs_and_reruns_idempotently(self) -> None:
+        from colab.colab_launch import configure_colab_env, detect_colab_hardware
+
+        env_keys = (
+            "FL_STORAGE_DIR",
+            "FL_CHECKPOINT_DIR",
+            "FL_WORKER_TOKEN",
+            "FL_PHOTOREAL_T2V_MODEL",
+            "FL_PHOTOREAL_I2V_MODEL",
+            "FL_DIFFUSERS_I2V_MODEL",
+        )
+        saved_env = {k: os.environ.get(k) for k in env_keys}
+        try:
+            # Regression test for Colab Step 4 failure: storage_dir & checkpoint_dir do not exist yet
+            non_existent_storage = os.path.join(self.tmp_dir, "nested", "fl_worker_storage")
+            non_existent_ckpts = os.path.join(self.tmp_dir, "nested", "fl_vision_engine", "checkpoints")
+            self.assertFalse(os.path.exists(non_existent_storage))
+            self.assertFalse(os.path.exists(non_existent_ckpts))
+
+            cfg1 = configure_colab_env(
+                storage_dir=non_existent_storage,
+                checkpoint_dir=non_existent_ckpts,
+                profile_name="auto",
+            )
+            self.assertTrue(os.path.isdir(non_existent_storage))
+            self.assertTrue(os.path.isdir(non_existent_ckpts))
+            self.assertGreater(float(cfg1["free_disk_gb"]), 0.0)
+
+            # Idempotent rerun must succeed without error and preserve token
+            cfg2 = configure_colab_env(
+                storage_dir=non_existent_storage,
+                checkpoint_dir=non_existent_ckpts,
+                profile_name="auto",
+            )
+            self.assertEqual(cfg1["token"], cfg2["token"])
+
+            # detect_colab_hardware & probe_photorealistic_cinema_status must also handle brand-new paths
+            brand_new = os.path.join(self.tmp_dir, "brand_new_probe_dir")
+            hw = detect_colab_hardware(brand_new)
+            self.assertTrue(os.path.isdir(brand_new))
+            self.assertGreater(hw.free_disk_gb, 0.0)
+            st = probe_photorealistic_cinema_status(os.path.join(self.tmp_dir, "brand_new_status_dir"))
+            self.assertFalse(st.ready)  # CPU host
+        finally:
+            for k, val in saved_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
+        # Verify all 6 code cells compile cleanly and execute Cell 2 twice in an isolated temp cwd
+        nb_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "colab", "FaceLook_Colab_GPU_Worker.ipynb")
+        )
+        with open(nb_path, "r", encoding="utf-8") as fh:
+            nb = json.load(fh)
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        self.assertEqual(len(code_cells), 6)
+        for idx, cell in enumerate(code_cells):
+            src = "".join(cell.get("source", []))
+            compile(src, f"colab_cell_{idx + 1}.py", "exec")
+
+        cell2_src = "".join(code_cells[1]["source"])
+        orig_cwd = os.getcwd()
+        orig_sys_path = list(os.sys.path)
+        try:
+            with tempfile.TemporaryDirectory() as sandbox:
+                # Execute Cell 2 twice inside sandbox (patch /content check to sandbox when running as test)
+                patched_cell2 = cell2_src.replace('"/content"', f'"{sandbox}"')
+                ns = {}
+                exec(compile(patched_cell2, "cell2_run1.py", "exec"), ns)
+                exec(compile(patched_cell2, "cell2_run2.py", "exec"), ns)
+                self.assertTrue(os.path.isdir(os.path.join(sandbox, "fl_vision_engine", "fl_vision")))
+                self.assertTrue(os.path.isdir(os.path.join(sandbox, "fl_worker_storage")))
+                self.assertTrue(os.path.isdir(os.path.join(sandbox, "fl_vision_engine", "checkpoints")))
+        finally:
+            os.chdir(orig_cwd)
+            os.sys.path[:] = orig_sys_path
+
 
 if __name__ == "__main__":
     unittest.main()

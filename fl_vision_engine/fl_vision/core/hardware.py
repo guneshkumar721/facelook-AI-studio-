@@ -29,7 +29,13 @@ class ComputeCapabilities:
 
 def probe_compute_capabilities(storage_dir: str = ".") -> ComputeCapabilities:
     cpu_cores = os.cpu_count() or 1
-    usage = shutil.disk_usage(os.path.abspath(storage_dir))
+    abs_storage = os.path.abspath(storage_dir or ".")
+    try:
+        os.makedirs(abs_storage, exist_ok=True)
+        disk_target = abs_storage
+    except OSError:
+        disk_target = "."
+    usage = shutil.disk_usage(disk_target)
     free_disk_mb = int(usage.free // (1024 * 1024))
 
     try:

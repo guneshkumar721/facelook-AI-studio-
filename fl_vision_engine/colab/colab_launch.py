@@ -64,7 +64,9 @@ class ColabHardwareProfile:
 
 
 def detect_colab_hardware(storage_dir: str = ".") -> ColabHardwareProfile:
-    usage = shutil.disk_usage(os.path.abspath(storage_dir))
+    abs_storage = os.path.abspath(storage_dir or ".")
+    os.makedirs(abs_storage, exist_ok=True)
+    usage = shutil.disk_usage(abs_storage)
     free_disk_gb = round(usage.free / (1024.0 ** 3), 2)
 
     system_ram_gb = 0.0
@@ -125,15 +127,17 @@ def configure_colab_env(
     worker_token: str = "",
     hw: Optional[ColabHardwareProfile] = None,
 ) -> Dict[str, str]:
-    hw_info = hw or detect_colab_hardware(storage_dir)
+    abs_storage = os.path.abspath(storage_dir)
+    abs_ckpt = os.path.abspath(checkpoint_dir)
+    os.makedirs(abs_storage, exist_ok=True)
+    os.makedirs(abs_ckpt, exist_ok=True)
+
+    hw_info = hw or detect_colab_hardware(abs_storage)
     selected_key, spec = select_colab_model_profile(profile_name, hw_info)
     token = worker_token.strip() or os.environ.get("FL_WORKER_TOKEN", "").strip() or f"flk_{secrets.token_urlsafe(18)}"
 
-    os.makedirs(storage_dir, exist_ok=True)
-    os.makedirs(checkpoint_dir, exist_ok=True)
-
-    os.environ["FL_STORAGE_DIR"] = os.path.abspath(storage_dir)
-    os.environ["FL_CHECKPOINT_DIR"] = os.path.abspath(checkpoint_dir)
+    os.environ["FL_STORAGE_DIR"] = abs_storage
+    os.environ["FL_CHECKPOINT_DIR"] = abs_ckpt
     os.environ["FL_WORKER_TOKEN"] = token
     os.environ["FL_PHOTOREAL_T2V_MODEL"] = spec["t2v_model"]
     if spec["i2v_model"]:
@@ -152,6 +156,9 @@ def configure_colab_env(
         "gpu_name": hw_info.gpu_name,
         "vram_mb": str(hw_info.vram_mb),
         "system_ram_gb": str(hw_info.system_ram_gb),
+        "free_disk_gb": str(hw_info.free_disk_gb),
+        "storage_dir": abs_storage,
+        "checkpoint_dir": abs_ckpt,
     }
 
 
@@ -166,6 +173,9 @@ def run_colab_proof_gate(
 ) -> Dict[str, object]:
     from fl_vision.engines.diffusers_cinema import run_short_actor_visual_proof
 
+    abs_storage = os.path.abspath(storage_dir)
+    os.makedirs(abs_storage, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
     clamped = max(5, min(10, int(duration_sec)))
     return run_short_actor_visual_proof(
         prompt=prompt,
@@ -174,7 +184,7 @@ def run_colab_proof_gate(
         height=height,
         fps=fps,
         duration_sec=clamped,
-        storage_dir=storage_dir,
+        storage_dir=abs_storage,
     )
 
 

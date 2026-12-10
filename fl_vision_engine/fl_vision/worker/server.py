@@ -964,7 +964,11 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
             except RuntimeError as err:
                 self._send_json(503, {"detail": str(err)})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return ReusableThreadingHTTPServer((host, port), Handler)
 
 
 def create_app():
