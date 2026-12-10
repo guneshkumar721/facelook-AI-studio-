@@ -2,33 +2,44 @@
 FL-Photorealistic Bollywood Live-Action Cinema Backend (External GPU Worker).
 Ownership: Original FaceLook Architecture (Apache-2.0).
 
-Supports real open-weights live-action human video synthesis on a CUDA GPU node:
-  - Text-to-Video:  Wan-AI/Wan2.1-T2V-14B-Diffusers / THUDM/CogVideoX-5b
-  - Image-to-Video: Wan-AI/Wan2.1-I2V-14B-720P-Diffusers / THUDM/CogVideoX-5b-I2V
-  - Actor Identity Portrait Casting: Flux / SDXL portrait anchors (FL_PORTRAIT_T2I_MODEL)
-  - 1080p Spatial Tiling: Native 720p/1080p latent synthesis or explicit tiled spatial SR telemetry
+Supports real open-weights live-action human video synthesis on a CUDA GPU node
+(Google Colab T4/L4/A100, Kaggle, or local RTX workstation):
+  - Free Colab T4 (15 GB VRAM / 12.7 GB RAM):
+      * Wan-AI/Wan2.1-T2V-1.3B-Diffusers (recommended default for T4)
+      * THUDM/CogVideoX-2b
+  - Colab Pro L4 / A100 / Workstation (>=22 GB VRAM):
+      * Wan-AI/Wan2.1-T2V-14B-Diffusers / Wan-AI/Wan2.1-I2V-14B-720P-Diffusers
+      * THUDM/CogVideoX-5b / THUDM/CogVideoX-5b-I2V
+  - Optional: Lightricks/LTX-Video-0.9.5
 
 Fail-Closed Honesty Guarantee:
   - NEVER fakes photorealistic inference when CUDA GPU, torch, diffusers, or model weights are absent.
-  - Runs a short 2-second human-actor visual proof check and validates natural texture entropy
-    before committing to a full 180s (4,320 frames @ 24 FPS) generation.
+  - Runs a 5-10 second human-actor visual proof check and validates natural micro-texture entropy,
+    non-zero temporal motion, zero excessive duplicate frames, and real stream duration
+    before committing to a full 180s (or multi-minute) generation.
 """
 
 from dataclasses import dataclass, asdict
-import math
+import gc
 import os
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 from fl_vision.core.hardware import probe_compute_capabilities
+from fl_vision.engines.cinema_engine import inspect_video_quality
 from fl_vision.model.fl_micro_net import read_ppm_rgb
 
 
+DEFAULT_RECOMMENDED_T2V_T4 = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
 DEFAULT_RECOMMENDED_T2V = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 DEFAULT_RECOMMENDED_I2V = "Wan-AI/Wan2.1-I2V-14B-720P-Diffusers"
 DEFAULT_RECOMMENDED_PORTRAIT = "stabilityai/stable-diffusion-xl-base-1.0"
+
+_PIPELINE_CACHE: Dict[Tuple[str, bool], Any] = {}
+_PIPELINE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -97,16 +108,16 @@ def probe_photorealistic_cinema_status(storage_dir: str = ".") -> Photorealistic
     if not pil_ok:
         missing.append("Pillow (PIL) package missing.")
     if not caps.gpu_available:
-        missing.append("CUDA GPU not available on host (requires >=12 GB VRAM for 1080p, >=8 GB for 480p/720p).")
+        missing.append("CUDA GPU not available on host (requires >=12 GB VRAM for 1080p or Colab T4 >=8 GB for 480p/720p).")
     elif caps.vram_mb < 8192:
         missing.append(f"GPU VRAM too low ({caps.vram_mb} MB < 8192 MB minimum for video diffusion).")
     if not t2v_model and not i2v_model:
         missing.append(
             f"No photorealistic video diffusion weights configured "
-            f"(set FL_PHOTOREAL_T2V_MODEL={DEFAULT_RECOMMENDED_T2V} and/or FL_PHOTOREAL_I2V_MODEL={DEFAULT_RECOMMENDED_I2V})."
+            f"(set FL_PHOTOREAL_T2V_MODEL={DEFAULT_RECOMMENDED_T2V_T4} for T4 15GB or {DEFAULT_RECOMMENDED_T2V} for 24GB+)."
         )
-    if free_disk_gb < 25.0 and not (t2v_model or i2v_model):
-        missing.append(f"Low disk ({free_disk_gb} GB free < 25 GB minimum for open-weights diffusion checkpoints).")
+    if free_disk_gb < 15.0 and not (t2v_model or i2v_model):
+        missing.append(f"Low disk ({free_disk_gb} GB free < 15 GB minimum for open-weights diffusion checkpoints).")
 
     ready = bool(
         torch_ok
@@ -157,20 +168,29 @@ def inspect_photorealistic_frame_texture(mp4_or_image_path: str) -> Dict[str, An
     with tempfile.TemporaryDirectory() as tmp:
         pat = os.path.join(tmp, "proof_%04d.ppm")
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", mp4_or_image_path, "-vf", "scale=160:90", "-frames:v", "6", pat],
+            ["ffmpeg", "-y", "-i", mp4_or_image_path, "-vf", "fps=2,scale=160:90", "-frames:v", "12", pat],
             capture_output=True,
             text=True,
             check=False,
         )
         files = sorted(os.path.join(tmp, f) for f in os.listdir(tmp) if f.endswith(".ppm"))
         if proc.returncode != 0 or not files:
-            return {
-                "is_photorealistic": False,
-                "frame_count": 0,
-                "texture_detail_score": 0.0,
-                "flat_fill_ratio": 1.0,
-                "reason": "Unable to decode frames for photorealistic proof check.",
-            }
+            # Retry single-image decode without fps filter if input is an image (e.g. .ppm/.png)
+            proc2 = subprocess.run(
+                ["ffmpeg", "-y", "-i", mp4_or_image_path, "-vf", "scale=160:90", "-frames:v", "6", pat],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            files = sorted(os.path.join(tmp, f) for f in os.listdir(tmp) if f.endswith(".ppm"))
+            if proc2.returncode != 0 or not files:
+                return {
+                    "is_photorealistic": False,
+                    "frame_count": 0,
+                    "texture_detail_score": 0.0,
+                    "flat_fill_ratio": 1.0,
+                    "reason": "Unable to decode frames for photorealistic proof check.",
+                }
 
         hf_scores: List[float] = []
         flat_ratios: List[float] = []
@@ -219,14 +239,17 @@ def run_short_actor_visual_proof(
     width: int = 854,
     height: int = 480,
     fps: int = 24,
+    duration_sec: int = 5,
     ref_image_path: Optional[str] = None,
     storage_dir: str = ".",
 ) -> Dict[str, Any]:
     """
-    Step 5 Requirement: Renders a short 2-second photorealistic human-actor visual proof clip
-    via verified open-weights GPU video diffusion, checks natural micro-texture stats, and
-    returns structured proof results. Never substitutes cartoon or CPU fallback renders.
+    Renders a genuine 5-10 second photorealistic human-actor visual proof clip
+    via verified open-weights GPU video diffusion, checks natural micro-texture stats,
+    temporal motion delta, duplicate frame ratio, and stream duration BEFORE full movie rendering.
+    Never substitutes cartoon or CPU fallback renders.
     """
+    clamped_duration = max(5, min(10, int(duration_sec)))
     status = probe_photorealistic_cinema_status(storage_dir)
     if not status.ready:
         return {
@@ -235,7 +258,11 @@ def run_short_actor_visual_proof(
             "backend_used": status.backend_name,
             "native_resolution": "0x0",
             "frame_count": 0,
+            "duration_sec": 0.0,
+            "fps": 0.0,
             "texture_detail_score": 0.0,
+            "flat_fill_ratio": 1.0,
+            "mean_frame_delta": 0.0,
             "proof_mp4_path": "",
             "blockers": status.missing_requirements,
             "message": "Short visual proof blocked before inference: " + " | ".join(status.missing_requirements),
@@ -247,23 +274,141 @@ def run_short_actor_visual_proof(
         width=width,
         height=height,
         fps=fps,
-        duration_sec=2,
+        duration_sec=clamped_duration,
         ref_image_path=ref_image_path,
         storage_dir=storage_dir,
     )
     tex_audit = inspect_photorealistic_frame_texture(out_mp4_path)
-    verified = bool(tex_audit["is_photorealistic"])
+    qc = inspect_video_quality(
+        out_mp4_path,
+        native_width=clip_info["native_width"],
+        native_height=clip_info["native_height"],
+        ref_image_ppm=ref_image_path,
+        hardware_used="cuda",
+        checkpoint_sha256="external-diffusers",
+        mode="image2video" if ref_image_path else "text2video",
+        engine_kind="neural_photorealistic_gpu",
+        expected_duration_sec=float(clamped_duration),
+    )
+
+    blockers: List[str] = []
+    if not tex_audit["is_photorealistic"]:
+        blockers.append(tex_audit["reason"])
+    if qc.duration_sec < 4.5:
+        blockers.append(f"Proof clip too short ({qc.duration_sec:.2f}s < 5.0s minimum live-action proof).")
+    if qc.duplicate_frame_ratio > 0.25:
+        blockers.append(f"Static/duplicate frames too high ({qc.duplicate_frame_ratio * 100:.1f}% > 25%).")
+    if qc.mean_frame_delta < 0.003:
+        blockers.append(f"Insufficient human/scene motion in proof clip (mean_frame_delta={qc.mean_frame_delta}).")
+
+    verified = len(blockers) == 0 and qc.passed
+    if not verified and not blockers:
+        blockers.extend(qc.findings)
+
+    summary_msg = (
+        f"Verified {qc.duration_sec:.2f}s photorealistic actor proof ({clip_info['model_id']}, "
+        f"native={clip_info['native_width']}x{clip_info['native_height']}, "
+        f"texture={tex_audit['texture_detail_score']}, motion={qc.mean_frame_delta})."
+        if verified
+        else " | ".join(blockers)
+    )
+
     return {
         "verified": verified,
-        "is_photorealistic": verified,
+        "is_photorealistic": bool(tex_audit["is_photorealistic"]),
         "backend_used": clip_info["model_id"],
-        "native_resolution": f"{clip_info['width']}x{clip_info['height']}",
-        "frame_count": clip_info["frame_count"],
+        "native_resolution": f"{clip_info['native_width']}x{clip_info['native_height']}",
+        "frame_count": qc.frame_count or clip_info["frame_count"],
+        "duration_sec": qc.duration_sec,
+        "fps": qc.fps,
         "texture_detail_score": tex_audit["texture_detail_score"],
+        "flat_fill_ratio": tex_audit["flat_fill_ratio"],
+        "mean_frame_delta": qc.mean_frame_delta,
         "proof_mp4_path": os.path.abspath(out_mp4_path),
-        "blockers": [] if verified else [tex_audit["reason"]],
-        "message": tex_audit["reason"],
+        "blockers": blockers,
+        "message": summary_msg,
     }
+
+
+def _select_cuda_dtype(torch_mod: Any) -> Any:
+    """Uses bfloat16 on Ampere/Ada/Hopper (compute capability >= 8.0) and float16 on T4/Volta."""
+    try:
+        major, _ = torch_mod.cuda.get_device_capability(0)
+        if major >= 8 and torch_mod.cuda.is_bf16_supported():
+            return torch_mod.bfloat16
+    except Exception:
+        pass
+    return torch_mod.float16
+
+
+def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffusers_mod: Any) -> Any:
+    key = (model_id, use_i2v)
+    with _PIPELINE_LOCK:
+        cached = _PIPELINE_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+        # Evict any previous pipeline so Colab 12.7 GB system RAM stays clean
+        if _PIPELINE_CACHE:
+            _PIPELINE_CACHE.clear()
+            gc.collect()
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+
+        lower_id = model_id.lower()
+        dtype = _select_cuda_dtype(torch_mod)
+
+        if "wan" in lower_id:
+            # Load Wan VAE in float32 if AutoencoderKLWan is available for crisp skin/color fidelity
+            vae = None
+            if hasattr(diffusers_mod, "AutoencoderKLWan"):
+                try:
+                    vae = diffusers_mod.AutoencoderKLWan.from_pretrained(
+                        model_id, subfolder="vae", torch_dtype=torch_mod.float32
+                    )
+                except Exception:
+                    vae = None
+            pipe_cls = (
+                diffusers_mod.WanImageToVideoPipeline
+                if use_i2v
+                else diffusers_mod.WanPipeline
+            )
+            kwargs: Dict[str, Any] = {"torch_dtype": dtype}
+            if vae is not None:
+                kwargs["vae"] = vae
+            pipe = pipe_cls.from_pretrained(model_id, **kwargs)
+            if hasattr(diffusers_mod, "UniPCMultistepScheduler") and hasattr(pipe, "scheduler"):
+                try:
+                    pipe.scheduler = diffusers_mod.UniPCMultistepScheduler.from_config(
+                        pipe.scheduler.config, flow_shift=3.0
+                    )
+                except Exception:
+                    pass
+        elif "ltx" in lower_id:
+            pipe_cls = (
+                diffusers_mod.LTXImageToVideoPipeline
+                if use_i2v and hasattr(diffusers_mod, "LTXImageToVideoPipeline")
+                else diffusers_mod.LTXPipeline
+            )
+            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+        else:
+            pipe_cls = (
+                diffusers_mod.CogVideoXImageToVideoPipeline
+                if use_i2v
+                else diffusers_mod.CogVideoXPipeline
+            )
+            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+
+        if hasattr(pipe, "enable_model_cpu_offload"):
+            pipe.enable_model_cpu_offload()
+        if hasattr(pipe, "vae"):
+            if hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            if hasattr(pipe.vae, "enable_slicing"):
+                pipe.vae.enable_slicing()
+
+        _PIPELINE_CACHE[key] = pipe
+        return pipe
 
 
 def generate_photorealistic_cinema_clip(
@@ -272,14 +417,14 @@ def generate_photorealistic_cinema_clip(
     width: int = 1920,
     height: int = 1080,
     fps: int = 24,
-    duration_sec: int = 4,
+    duration_sec: int = 5,
     ref_image_path: Optional[str] = None,
     seed: int = 42,
     audio_wav_path: Optional[str] = None,
     storage_dir: str = ".",
 ) -> Dict[str, Any]:
     """
-    Executes real HuggingFace Diffusers photorealistic GPU video diffusion (`Wan2.1` or `CogVideoX`)
+    Executes real HuggingFace Diffusers photorealistic GPU video diffusion (`Wan2.1`, `CogVideoX`, or `LTX-Video`)
     for Hindi/Bollywood live-action scene synthesis. Strictly raises RuntimeError if GPU or trained
     model weights are missing.
     """
@@ -297,85 +442,91 @@ def generate_photorealistic_cinema_clip(
     use_i2v = bool(ref_image_path and os.path.exists(ref_image_path) and status.i2v_model)
     model_id = status.i2v_model if use_i2v else (status.t2v_model or status.i2v_model)
     lower_id = model_id.lower()
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     cinematic_prompt = (
-        f"Photorealistic 35mm live-action Bollywood cinema, real human actors with natural skin pores, "
-        f"expressive facial acting, naturalistic film lighting, shallow depth of field, high detail: {prompt}"
+        f"Photorealistic 35mm live-action Bollywood cinema film footage, real Indian human actors with natural skin pores, "
+        f"expressive facial acting, dynamic natural motion, naturalistic film lighting, shallow depth of field, high detail: {prompt}"
     )
     negative_prompt = (
         "cartoon, anime, 2d drawing, illustration, vector art, 3d render, cgi puppet, avatar, "
-        "blurry faces, deformed anatomy, static slideshow"
+        "claymation, plastic skin, blurry faces, deformed anatomy, static slideshow, frozen image"
     )
 
-    # Generate at native model resolution supported by VRAM; never claim low-res upscales are native 1080p
-    gen_w = min(width, 1280) if status.vram_mb < 24576 else width
-    gen_h = min(height, 720) if status.vram_mb < 24576 else height
-    gen_w = (gen_w // 16) * 16
-    gen_h = (gen_h // 16) * 16
-
-    if use_i2v and ref_image_path:
-        ref_img = Image.open(ref_image_path).convert("RGB").resize((gen_w, gen_h))
-        if "wan" in lower_id:
-            pipe = diffusers.WanImageToVideoPipeline.from_pretrained(model_id, torch_dtype=dtype)
-            pipe.enable_model_cpu_offload()
-            pipe.vae.enable_tiling()
-            num_frames = max(17, min(81, duration_sec * min(fps, 16)))
-            out = pipe(
-                image=ref_img,
-                prompt=cinematic_prompt,
-                negative_prompt=negative_prompt,
-                height=gen_h,
-                width=gen_w,
-                num_frames=num_frames,
-                guidance_scale=5.0,
-                generator=generator,
-            )
-            frames = out.frames[0]
-        else:
-            pipe = diffusers.CogVideoXImageToVideoPipeline.from_pretrained(model_id, torch_dtype=dtype)
-            pipe.enable_model_cpu_offload()
-            pipe.vae.enable_tiling()
-            num_frames = max(17, min(49, duration_sec * min(fps, 12)))
-            out = pipe(
-                image=ref_img,
-                prompt=cinematic_prompt,
-                num_frames=num_frames,
-                num_inference_steps=30,
-                guidance_scale=6.0,
-                generator=generator,
-            )
-            frames = out.frames[0]
+    # Size natively to what fits VRAM cleanly without OOM
+    is_small_vram = status.vram_mb < 22000
+    is_wan_1_3b = "wan" in lower_id and "1.3b" in lower_id
+    if is_wan_1_3b or (is_small_vram and "wan" in lower_id):
+        # Wan2.1 1.3B native 480p (832x480 landscape or 480x832 portrait)
+        gen_w = 480 if height > width else 832
+        gen_h = 832 if height > width else 480
+    elif "cogvideox-2b" in lower_id:
+        gen_w = 720 if width >= height else 480
+        gen_h = 480 if width >= height else 720
     else:
-        if "wan" in lower_id:
-            pipe = diffusers.WanPipeline.from_pretrained(model_id, torch_dtype=dtype)
-            pipe.enable_model_cpu_offload()
-            pipe.vae.enable_tiling()
-            num_frames = max(17, min(81, duration_sec * min(fps, 16)))
-            out = pipe(
-                prompt=cinematic_prompt,
-                negative_prompt=negative_prompt,
-                height=gen_h,
-                width=gen_w,
-                num_frames=num_frames,
-                guidance_scale=5.0,
-                generator=generator,
-            )
-            frames = out.frames[0]
-        else:
-            pipe = diffusers.CogVideoXPipeline.from_pretrained(model_id, torch_dtype=dtype)
-            pipe.enable_model_cpu_offload()
-            pipe.vae.enable_tiling()
-            num_frames = max(17, min(49, duration_sec * min(fps, 12)))
-            out = pipe(
-                prompt=cinematic_prompt,
-                num_frames=num_frames,
-                num_inference_steps=30,
-                guidance_scale=6.0,
-                generator=generator,
-            )
-            frames = out.frames[0]
+        gen_w = min(width, 1280) if status.vram_mb < 24576 else width
+        gen_h = min(height, 720) if status.vram_mb < 24576 else height
+
+    gen_w = max(256, (gen_w // 16) * 16)
+    gen_h = max(256, (gen_h // 16) * 16)
+    out_w = max(256, (width // 2) * 2)
+    out_h = max(256, (height // 2) * 2)
+
+    pipe = _get_or_load_pipeline(model_id, use_i2v, torch, diffusers)
+    steps = int(os.environ.get("FL_PHOTOREAL_STEPS", "28"))
+
+    if "wan" in lower_id:
+        native_fps = 16
+        # Wan requires (num_frames - 1) % 4 == 0. For 5s @ 16fps -> 81 frames (5.06s); up to 129 frames (8s).
+        raw_frames = max(81, min(129, int(round(duration_sec * native_fps)) + 1))
+        num_frames = ((raw_frames - 1) // 4) * 4 + 1
+        call_kwargs: Dict[str, Any] = {
+            "prompt": cinematic_prompt,
+            "negative_prompt": negative_prompt,
+            "height": gen_h,
+            "width": gen_w,
+            "num_frames": num_frames,
+            "num_inference_steps": steps,
+            "guidance_scale": 5.0,
+            "generator": generator,
+        }
+        if use_i2v and ref_image_path:
+            call_kwargs["image"] = Image.open(ref_image_path).convert("RGB").resize((gen_w, gen_h))
+        out = pipe(**call_kwargs)
+        frames = out.frames[0]
+    elif "ltx" in lower_id:
+        native_fps = 24
+        raw_frames = max(121, min(241, duration_sec * native_fps + 1))
+        num_frames = ((raw_frames - 1) // 8) * 8 + 1
+        call_kwargs = {
+            "prompt": cinematic_prompt,
+            "negative_prompt": negative_prompt,
+            "width": (gen_w // 32) * 32,
+            "height": (gen_h // 32) * 32,
+            "num_frames": num_frames,
+            "num_inference_steps": steps,
+            "guidance_scale": 3.0,
+            "generator": generator,
+        }
+        if use_i2v and ref_image_path:
+            call_kwargs["image"] = Image.open(ref_image_path).convert("RGB").resize((call_kwargs["width"], call_kwargs["height"]))
+        out = pipe(**call_kwargs)
+        frames = out.frames[0]
+    else:
+        native_fps = 8 if "2b" in lower_id else 16
+        # CogVideoX-2b / 5b: 49 frames @ 8fps = 6.125s (clean 5-10s proof!)
+        num_frames = 49 if "2b" in lower_id or native_fps == 8 else max(49, min(81, duration_sec * native_fps + 1))
+        call_kwargs = {
+            "prompt": cinematic_prompt,
+            "num_frames": num_frames,
+            "num_inference_steps": steps,
+            "guidance_scale": 6.0,
+            "generator": generator,
+        }
+        if use_i2v and ref_image_path:
+            call_kwargs["image"] = Image.open(ref_image_path).convert("RGB").resize((gen_w, gen_h))
+        out = pipe(**call_kwargs)
+        frames = out.frames[0]
 
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -383,18 +534,29 @@ def generate_photorealistic_cinema_clip(
             pil_frm = frm if hasattr(frm, "save") else Image.fromarray(frm)
             pil_frm.save(os.path.join(tmp, f"frame_{idx + 1:05d}.png"))
 
-        out_w = (width // 2) * 2
-        out_h = (height // 2) * 2
-        cmd = ["ffmpeg", "-y", "-framerate", str(fps), "-i", os.path.join(tmp, "frame_%05d.png")]
+        # Preserve full 5-10s temporal duration & avoid duplicate frames:
+        # if target fps > native_fps, use motion-blended minterpolate instead of frame duplication!
+        target_fps = max(native_fps, int(fps))
+        vf_parts: List[str] = []
+        if target_fps > native_fps:
+            vf_parts.append(f"minterpolate=fps={target_fps}:mi_mode=blend")
+        vf_parts.append(f"scale={out_w}:{out_h}:flags=lanczos")
+        vf_chain = ",".join(vf_parts)
+
+        cmd = ["ffmpeg", "-y", "-framerate", str(native_fps), "-i", os.path.join(tmp, "frame_%05d.png")]
         if audio_wav_path and os.path.exists(audio_wav_path):
             cmd.extend(["-i", audio_wav_path])
-        cmd.extend(["-vf", f"scale={out_w}:{out_h}:flags=lanczos", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"])
+        cmd.extend(["-vf", vf_chain, "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"])
         if audio_wav_path and os.path.exists(audio_wav_path):
             cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
         cmd.extend(["-movflags", "+faststart", out_mp4_path])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Photorealistic MP4 encode failed: {proc.stderr[-300:]}")
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     return {
         "model_id": model_id,
@@ -403,7 +565,9 @@ def generate_photorealistic_cinema_clip(
         "width": out_w,
         "height": out_h,
         "frame_count": len(frames),
-        "fps": fps,
+        "native_fps": native_fps,
+        "fps": target_fps,
         "is_upscaled": (gen_w != out_w or gen_h != out_h),
         "engine_kind": "neural_photorealistic_gpu",
     }
+

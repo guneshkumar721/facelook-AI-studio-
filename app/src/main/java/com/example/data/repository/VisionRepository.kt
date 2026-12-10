@@ -773,8 +773,8 @@ class VisionRepository(
 
         runCatching {
             val health = api.getHealth(bearer)
-            if (!health.learnedModelReady) {
-                throw IllegalStateException("Worker has no trained neural checkpoint loaded.")
+            if (!health.learnedModelReady && !health.photorealisticReady && !health.neuralI2vReady) {
+                throw IllegalStateException("Worker has no trained neural checkpoint or photorealistic GPU diffusion model loaded.")
             }
             val resPreset = ResolutionPreset.fromLabel(project.resolutionLabel)
             val requiresPhotoreal = VisualStylePreset.requiresPhotorealisticBackend(project.visualStyle, project.prompt)
@@ -802,25 +802,32 @@ class VisionRepository(
             } else {
                 val refB64 = readReferenceImageBase64(project.referenceImageUri)
                 if (requiresPhotoreal) {
-                    val proof = api.runPhotorealisticProof(
-                        bearerToken = bearer,
-                        request = WorkerProofRequest(
-                            projectId = project.id,
-                            prompt = project.prompt,
-                            visualStyle = project.visualStyle,
-                            width = reqWidth,
-                            height = reqHeight,
-                            fps = project.fps,
-                            referenceImageBase64 = refB64
-                        )
+                    val proof = verifyAndDownloadActorProof(
+                        api = api,
+                        bearer = bearer,
+                        projectId = project.id,
+                        prompt = project.prompt,
+                        visualStyle = project.visualStyle,
+                        reqWidth = reqWidth,
+                        reqHeight = reqHeight,
+                        fps = project.fps,
+                        refB64 = refB64
                     )
                     if (!proof.verified || !proof.isPhotorealistic) {
                         val proofErr = "Short Human-Actor Visual Proof FAILED (${proof.backendUsed}): ${proof.message} " +
                             proof.blockers.joinToString(" | ")
                         db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = proofErr, updatedAt = System.currentTimeMillis()))
-                        logJob(project.id, "visual_proof", "Photorealistic Actor Proof", "failed", 0f, proofErr)
+                        logJob(project.id, "visual_proof", "Photorealistic Actor Proof (5-10s)", "failed", 0f, proofErr)
                         throw IllegalStateException(proofErr)
                     }
+                    logJob(
+                        projectId = project.id,
+                        jobType = "visual_proof",
+                        computeTarget = proof.backendUsed,
+                        status = "completed",
+                        progress = 1f,
+                        message = "Passed ${proof.durationSec}s proof (${proof.nativeResolution}, detail=${proof.textureDetailScore})"
+                    )
                 }
                 api.generateUnified(
                     bearerToken = bearer,
@@ -860,7 +867,8 @@ class VisionRepository(
             var pauseSent = false
             var cancelSent = false
             var polls = 0
-            while (jobState.status !in listOf("completed", "failed", "paused", "cancelled") && polls < 720) {
+            var transientPollErrors = 0
+            while (jobState.status !in listOf("completed", "failed", "paused", "cancelled") && polls < 2400) {
                 if (shouldCancel() && !cancelSent) {
                     jobState = api.cancelJob(bearer, jobState.jobId)
                     cancelSent = true
@@ -868,10 +876,19 @@ class VisionRepository(
                     jobState = api.pauseJob(bearer, jobState.jobId)
                     pauseSent = true
                 }
-                kotlinx.coroutines.delay(500L)
-                jobState = api.getJobStatus(bearer, jobState.jobId)
-                onJobUpdate(jobState)
-                syncWorkerScenesToRoom(project, scenes, jobState)
+                kotlinx.coroutines.delay(1500L)
+                val pollRes = runCatching { api.getJobStatus(bearer, jobState.jobId) }
+                if (pollRes.isSuccess) {
+                    transientPollErrors = 0
+                    jobState = pollRes.getOrThrow()
+                    onJobUpdate(jobState)
+                    syncWorkerScenesToRoom(project, scenes, jobState)
+                } else {
+                    transientPollErrors++
+                    if (transientPollErrors >= 5) {
+                        throw pollRes.exceptionOrNull() ?: IllegalStateException("Lost connection to worker during polling.")
+                    }
+                }
                 polls++
             }
 
@@ -1116,19 +1133,79 @@ class VisionRepository(
             val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project?.aspectRatioLabel }
                 ?: AspectRatioPreset.LANDSCAPE_16_9
             val (reqW, reqH) = arPreset.dimensionsFor(resPreset.shortSidePx)
-            api.runPhotorealisticProof(
-                bearerToken = bearer,
-                request = WorkerProofRequest(
-                    projectId = project?.id ?: "proof_${UUID.randomUUID().toString().take(6)}",
-                    prompt = (promptOverride ?: project?.prompt ?: "Photorealistic Bollywood actor speaking expressively in rain-lit Mumbai street.").take(1000),
-                    visualStyle = project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
-                    width = reqW,
-                    height = reqH,
-                    fps = project?.fps ?: 24,
-                    referenceImageBase64 = readReferenceImageBase64(project?.referenceImageUri)
-                )
+            verifyAndDownloadActorProof(
+                api = api,
+                bearer = bearer,
+                projectId = project?.id ?: "proof_${UUID.randomUUID().toString().take(6)}",
+                prompt = (promptOverride ?: project?.prompt ?: "Photorealistic Bollywood actor speaking expressively in rain-lit Mumbai street.").take(1000),
+                visualStyle = project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                reqWidth = reqW,
+                reqHeight = reqH,
+                fps = project?.fps ?: 24,
+                refB64 = readReferenceImageBase64(project?.referenceImageUri)
             )
         }
+
+    private suspend fun verifyAndDownloadActorProof(
+        api: FlWorkerApi,
+        bearer: String,
+        projectId: String,
+        prompt: String,
+        visualStyle: String,
+        reqWidth: Int,
+        reqHeight: Int,
+        fps: Int,
+        refB64: String?
+    ): WorkerProofResponse {
+        val proof = api.runPhotorealisticProof(
+            bearerToken = bearer,
+            request = WorkerProofRequest(
+                projectId = projectId,
+                prompt = prompt,
+                visualStyle = visualStyle,
+                width = reqWidth,
+                height = reqHeight,
+                fps = fps,
+                durationSec = 5,
+                referenceImageBase64 = refB64
+            )
+        )
+        if (!proof.verified || !proof.isPhotorealistic) {
+            return proof
+        }
+        val proofPid = proof.projectId.ifBlank { projectId }
+        if (proof.proofVideoUrl.isBlank()) {
+            return proof
+        }
+        val projDir = visionCore.getProjectDir(proofPid)
+        val localProofFile = File(projDir, "${proofPid}_actor_proof.mp4")
+        val dlRes = runCatching {
+            api.downloadProofVideo(bearer, proofPid).byteStream().use { input ->
+                localProofFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        if (dlRes.isFailure || !localProofFile.exists() || localProofFile.length() < 32L) {
+            return proof
+        }
+        val localSamples = com.example.engine.I2vMotionValidator.extractFramesFromMp4(localProofFile, maxSamples = 6)
+        return try {
+            if (localSamples.isNotEmpty()) {
+                val texAudit = com.example.engine.I2vMotionValidator.inspectPhotorealisticFrameProof(localSamples)
+                if (!texAudit.passed) {
+                    return proof.copy(
+                        verified = false,
+                        isPhotorealistic = false,
+                        proofMp4Path = localProofFile.absolutePath,
+                        blockers = proof.blockers + texAudit.finding,
+                        message = texAudit.finding
+                    )
+                }
+            }
+            proof.copy(proofMp4Path = localProofFile.absolutePath)
+        } finally {
+            localSamples.forEach { it.recycle() }
+        }
+    }
 
     suspend fun runLearnedWorkerGeneration(
         projectId: String,

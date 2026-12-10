@@ -11,6 +11,9 @@ concurrency:
   group: facelook-ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   verify-and-package:
     name: Verify Engine, Test Android & Upload APK Artifact
@@ -71,13 +74,14 @@ jobs:
         run: |
           mkdir -p delivery
           cp app/build/outputs/apk/debug/app-debug.apk delivery/facelook-vision-debug.apk
+          python3 fl_vision_engine/colab/build_standalone_notebook.py
           ZIP_ITEMS=(app fl_vision_engine gradle docs .github build.gradle.kts settings.gradle.kts gradle.properties metadata.json)
           for opt in README.md debug.keystore.base64 .gitignore .env.example; do
             [ -e "$opt" ] && ZIP_ITEMS+=("$opt")
           done
           rm -f delivery/facelook-vision-source.zip
           zip -r delivery/facelook-vision-source.zip "${ZIP_ITEMS[@]}" -x "*/build/*" "*/.gradle/*" "*/__pycache__/*"
-          (cd delivery && sha256sum facelook-vision-debug.apk facelook-vision-source.zip sample-text-to-video.mp4 sample-image-to-video.mp4 > SHA256SUMS.txt)
+          (cd delivery && sha256sum facelook-vision-debug.apk FaceLook_Colab_GPU_Worker.ipynb facelook-vision-source.zip sample-text-to-video.mp4 sample-image-to-video.mp4 > SHA256SUMS.txt)
 
       - name: Upload Downloadable Android APK Artifact
         uses: actions/upload-artifact@v4
@@ -86,9 +90,34 @@ jobs:
           path: delivery/facelook-vision-debug.apk
           retention-days: 90
 
-      - name: Upload Complete Delivery Bundle (APK, Source ZIP & Sample MP4s)
+      - name: Upload Complete Delivery Bundle (APK, Notebook, Source ZIP & Sample MP4s)
         uses: actions/upload-artifact@v4
         with:
           name: facelook-vision-delivery-bundle
           path: delivery/
           retention-days: 90
+
+      - name: Publish Direct-Download GitHub Release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="latest-android-apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              delivery/facelook-vision-debug.apk \
+              delivery/FaceLook_Colab_GPU_Worker.ipynb \
+              delivery/SHA256SUMS.txt \
+              --clobber
+            gh release edit "$TAG" \
+              --title "FaceLook VISION AI — Latest Android APK & Colab Notebook" \
+              --notes "Direct mobile download assets built from commit ${GITHUB_SHA}."
+          else
+            gh release create "$TAG" \
+              delivery/facelook-vision-debug.apk \
+              delivery/FaceLook_Colab_GPU_Worker.ipynb \
+              delivery/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "FaceLook VISION AI — Latest Android APK & Colab Notebook" \
+              --notes "Direct mobile download assets built from commit ${GITHUB_SHA}."
+          fi

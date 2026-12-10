@@ -184,6 +184,68 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertTrue(photo_audit["is_photorealistic"])
         self.assertGreaterEqual(photo_audit["texture_detail_score"], 0.024)
 
+    def test_colab_notebook_and_t4_model_autoconfig_and_proof_video_endpoint(self) -> None:
+        from colab.colab_launch import ColabHardwareProfile, select_colab_model_profile
+
+        t4_hw = ColabHardwareProfile(
+            gpu_available=True, gpu_name="Tesla T4", vram_mb=15360, system_ram_gb=12.67, free_disk_gb=48.0
+        )
+        t4_key, t4_spec = select_colab_model_profile("auto", t4_hw)
+        self.assertEqual(t4_key, "wan2.1-1.3b")
+        self.assertEqual(t4_spec["t2v_model"], "Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
+
+        a100_hw = ColabHardwareProfile(
+            gpu_available=True, gpu_name="NVIDIA A100-SXM4-40GB", vram_mb=40960, system_ram_gb=83.5, free_disk_gb=120.0
+        )
+        a100_key, a100_spec = select_colab_model_profile("auto", a100_hw)
+        self.assertEqual(a100_key, "wan2.1-14b")
+        self.assertEqual(a100_spec["t2v_model"], "Wan-AI/Wan2.1-T2V-14B-Diffusers")
+
+        nb_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "colab", "FaceLook_Colab_GPU_Worker.ipynb")
+        )
+        self.assertTrue(os.path.exists(nb_path))
+        with open(nb_path, "r", encoding="utf-8") as fh:
+            nb = json.load(fh)
+        self.assertEqual(nb["nbformat"], 4)
+        self.assertGreaterEqual(len(nb["cells"]), 7)
+        joined_src = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
+        self.assertIn("nvidia-smi", joined_src)
+        self.assertIn("ENGINE_TAR_GZ_B64", joined_src)
+        self.assertIn("run_colab_proof_gate", joined_src)
+        self.assertIn("launch_cloudflared_tunnel", joined_src)
+
+        # Verify embedded base64 tarball actually extracts fl_vision & colab launcher cleanly
+        import base64
+        import io
+        import tarfile
+
+        step2_src = "".join(nb["cells"][2]["source"])
+        b64_payload = step2_src.split('ENGINE_TAR_GZ_B64 = """\n')[1].split('\n"""')[0].replace("\n", "")
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64_payload)), mode="r:gz") as tar:
+            names = set(tar.getnames())
+            self.assertIn("fl_vision/worker/server.py", names)
+            self.assertIn("fl_vision/engines/diffusers_cinema.py", names)
+            self.assertIn("colab/colab_launch.py", names)
+
+        # Proof MP4 stream endpoint returns 404 when missing and 200 video/mp4 when present
+        code_404, _ = self._request("GET", "/api/v1/proof/proof_missing_1/video")
+        self.assertEqual(code_404, 404)
+
+        proof_dir = os.path.join(self.storage_dir, "proof_dl_test")
+        os.makedirs(proof_dir, exist_ok=True)
+        proof_mp4 = os.path.join(proof_dir, "actor_proof.mp4")
+        with open(proof_mp4, "wb") as mfh:
+            mfh.write(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+        req = Request(
+            f"http://127.0.0.1:{self.port}/api/v1/proof/proof_dl_test/video",
+            headers={"Authorization": "Bearer test-token-123"},
+        )
+        with urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Content-Type"), "video/mp4")
+            self.assertIn(b"ftypmp42", resp.read())
+
 
 if __name__ == "__main__":
     unittest.main()

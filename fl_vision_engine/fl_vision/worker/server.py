@@ -174,7 +174,7 @@ class WorkerRuntimeState:
             "capabilities": caps.to_dict(),
             "trained_models": records,
             "learned_model_ready": self.get_active_learned_checkpoint() is not None,
-            "supported_resolutions": get_supported_resolutions(has_dit, caps.gpu_available, caps.vram_mb),
+            "supported_resolutions": get_supported_resolutions(has_dit or photoreal_status.ready, caps.gpu_available, caps.vram_mb),
             "supported_fps": [24, 25, 30, 60],
             "max_duration_minutes": 30,
             "budget_1080p_30m": estimate_1080p_budget(1800, 24).to_dict(),
@@ -205,32 +205,38 @@ class WorkerRuntimeState:
 
     def run_proof(self, body: Dict[str, Any]) -> Dict[str, Any]:
         pid = sanitize_id(str(body.get("project_id", f"proof_{uuid.uuid4().hex[:8]}")))
-        prompt = str(body.get("prompt", "")).strip() or "Photorealistic Bollywood live-action human actor in cinematic lighting."
+        prompt = str(body.get("prompt", "")).strip() or "Photorealistic Bollywood live-action human actor speaking expressively in cinematic lighting."
         width = max(64, int(body.get("width", 854)))
         height = max(64, int(body.get("height", 480)))
         fps = int(body.get("fps", 24))
+        duration_sec = max(5, min(10, int(body.get("duration_sec", 5))))
         proj_dir = os.path.join(self.storage_dir, pid)
         os.makedirs(proj_dir, exist_ok=True)
         ref_path = self._save_reference_image(proj_dir, body.get("reference_image_base64"))
         proof_mp4 = os.path.join(proj_dir, "actor_proof.mp4")
-        return run_short_actor_visual_proof(
+        result = run_short_actor_visual_proof(
             prompt=prompt,
             out_mp4_path=proof_mp4,
             width=width,
             height=height,
             fps=fps,
+            duration_sec=duration_sec,
             ref_image_path=ref_path,
             storage_dir=self.storage_dir,
         )
+        result["project_id"] = pid
+        result["proof_video_url"] = f"/api/v1/proof/{pid}/video" if result.get("verified") else ""
+        return result
 
     def _validate_resolution_gate(self, export_width: int, export_height: int) -> None:
         caps = probe_compute_capabilities(self.storage_dir)
         records = [r for r in self.ckpt_mgr.load_registry() if r.is_trained]
         has_dit = any(r.model_id == "fl-dit-1.0" and r.is_trained for r in records)
+        photoreal_ready = probe_photorealistic_cinema_status(self.storage_dir).ready
         short_side = min(export_width, export_height)
         long_side = max(export_width, export_height)
         if short_side > 480 or long_side > 854:
-            allowed_specs = get_supported_resolutions(has_dit, caps.gpu_available, caps.vram_mb)
+            allowed_specs = get_supported_resolutions(has_dit or photoreal_ready, caps.gpu_available, caps.vram_mb)
             matching_allowed = any(
                 s["supported"] and short_side <= min(s["width"], s["height"]) and long_side <= max(s["width"], s["height"])
                 for s in allowed_specs
@@ -238,7 +244,7 @@ class WorkerRuntimeState:
             if not matching_allowed:
                 raise ValueError(
                     f"Requested resolution {export_width}x{export_height} is locked: "
-                    "requires trained FL-DiT 1.0 + GPU VRAM (>=12288 MB for 1080p Full HD). "
+                    "requires trained FL-DiT 1.0 or Diffusers GPU + VRAM (>=12288 MB for 1080p Full HD). "
                     "Never substituting upscaled low-res as native HD/1080p."
                 )
 
@@ -518,14 +524,21 @@ class WorkerRuntimeState:
                 raise ValueError("Cannot resume a cancelled job.")
             if rec["status"] == "running":
                 return json.loads(json.dumps(rec))
+            require_photoreal = bool(rec.get("require_photorealistic", False))
             self._job_flags[jid] = {"pause": False, "cancel": False}
             rec["simulate_fail_scene_index"] = None
             rec["error_message"] = ""
             rec["status"] = "queued"
             rec["stage_label"] = "Resuming from saved window checkpoint"
-        ckpt_path = self.get_active_learned_checkpoint()
-        if not ckpt_path:
-            raise RuntimeError("No trained neural checkpoint registered on worker.")
+        if require_photoreal:
+            photoreal_status = probe_photorealistic_cinema_status(self.storage_dir)
+            if not photoreal_status.ready:
+                raise RuntimeError("Photorealistic GPU diffusion backend unavailable.")
+            ckpt_path = photoreal_status.t2v_model or photoreal_status.i2v_model
+        else:
+            ckpt_path = self.get_active_learned_checkpoint()
+            if not ckpt_path:
+                raise RuntimeError("No trained neural checkpoint registered on worker.")
         t = threading.Thread(target=self._execute_job, args=(jid, ckpt_path), daemon=True)
         t.start()
         return self.get_job(jid)
@@ -869,6 +882,23 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                         self._send_json(404, {"detail": "Final MP4 export not found"})
                         return
                     self._send_json(200, inspect_video_quality(mp4_path).to_dict())
+                elif path.startswith("/api/v1/proof/") and path.endswith("/video"):
+                    pid = sanitize_id(path[len("/api/v1/proof/") : -len("/video")])
+                    proof_mp4 = os.path.join(state.storage_dir, pid, "actor_proof.mp4")
+                    if not os.path.exists(proof_mp4):
+                        self._send_json(404, {"detail": "Actor proof MP4 not found"})
+                        return
+                    size = os.path.getsize(proof_mp4)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    with open(proof_mp4, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
                 elif path.startswith("/api/v1/exports/"):
                     pid = sanitize_id(path.split("/api/v1/exports/", 1)[1])
                     mp4_path = os.path.join(state.storage_dir, pid, "final_export.mp4")
@@ -1055,6 +1085,15 @@ def create_app():
         if not os.path.exists(mp4_path):
             raise HTTPException(status_code=404, detail="Final MP4 export not found")
         return inspect_video_quality(mp4_path).to_dict()
+
+    @app.get("/api/v1/proof/{project_id}/video")
+    def download_proof_video(project_id: str, request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        pid = sanitize_id(project_id)
+        proof_mp4 = os.path.join(state.storage_dir, pid, "actor_proof.mp4")
+        if not os.path.exists(proof_mp4):
+            raise HTTPException(status_code=404, detail="Actor proof MP4 not found")
+        return FileResponse(proof_mp4, media_type="video/mp4", filename=f"{pid}_actor_proof.mp4")
 
     @app.get("/api/v1/exports/{project_id}")
     def download_export(project_id: str, request: Request, authorization: str = Header(default="")):

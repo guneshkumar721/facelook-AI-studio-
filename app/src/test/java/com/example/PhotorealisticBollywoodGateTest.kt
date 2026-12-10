@@ -256,6 +256,17 @@ class PhotorealisticBollywoodGateTest {
 
         composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("photorealistic_readiness_card"))
         composeRule.onNodeWithTag("photorealistic_readiness_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("download_colab_ipynb_btn"))
+        composeRule.onNodeWithTag("download_colab_ipynb_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("open_google_colab_btn"))
+        composeRule.onNodeWithTag("open_google_colab_btn").assertIsDisplayed()
+        app.assets.open("FaceLook_Colab_GPU_Worker.ipynb").use { stream ->
+            val raw = stream.readBytes().decodeToString()
+            assertTrue("Expected standalone Colab notebook > 50KB in assets", raw.length > 50_000)
+            assertTrue("Expected standalone Colab notebook in Android assets", raw.contains("ENGINE_TAR_GZ_B64"))
+            assertTrue("Notebook must not contain giant single lines that break mobile viewers", raw.lineSequence().maxOf { it.length } < 500)
+        }
+
         composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("run_actor_proof_btn"))
         composeRule.onNodeWithTag("run_actor_proof_btn").performClick()
 
@@ -264,5 +275,62 @@ class PhotorealisticBollywoodGateTest {
         }
         composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("actor_proof_result_card"))
         composeRule.onNodeWithTag("actor_proof_result_card").assertIsDisplayed()
+    }
+
+    @Test
+    fun `colab diffusers gpu worker without fl_micronet checkpoint passes 5s proof and downloads proof mp4`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        val proofCalls = AtomicInteger(0)
+        val proofDownloadCalls = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val reqBody = ex.requestBody.readBytes().decodeToString()
+            when (path) {
+                "/api/v1/health" -> {
+                    val body = """{"status":"ok","engine":"FL-Vision Colab T4","learned_model_ready":false,"active_i2v_engine":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","neural_i2v_ready":true,"photorealistic_ready":true,"photorealistic_backend":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","photorealistic_missing":[],"capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/api/v1/proof" -> {
+                    proofCalls.incrementAndGet()
+                    assertTrue("Expected 5-10s duration_sec in proof request: $reqBody", reqBody.contains("\"duration_sec\":5"))
+                    val body = """{"project_id":"colab_t4_proof","verified":true,"is_photorealistic":true,"backend_used":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","native_resolution":"832x480","frame_count":120,"duration_sec":5.06,"fps":24.0,"texture_detail_score":0.048,"flat_fill_ratio":0.22,"mean_frame_delta":0.021,"proof_mp4_path":"/content/fl_worker_storage/colab_t4_proof/actor_proof.mp4","proof_video_url":"/api/v1/proof/colab_t4_proof/video","blockers":[],"message":"Verified 5.06s photorealistic actor proof."}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/api/v1/proof/colab_t4_proof/video" -> {
+                    proofDownloadCalls.incrementAndGet()
+                    val mp4Bytes = ByteArray(64).apply {
+                        val header = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte())
+                        System.arraycopy(header, 0, this, 0, header.size)
+                    }
+                    ex.responseHeaders.add("Content-Type", "video/mp4")
+                    ex.sendResponseHeaders(200, mp4Bytes.size.toLong())
+                    ex.responseBody.use { it.write(mp4Bytes) }
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+        server.start()
+
+        try {
+            app.repository.updateWorkerSettings("http://127.0.0.1:${server.address.port}", "colab-tok")
+            val proof = app.repository.runPhotorealisticActorProof(
+                promptOverride = "Photorealistic Bollywood hero and heroine talking at dusk in Mumbai."
+            )
+            assertTrue("Expected Colab T4 proof to verify cleanly: $proof", proof.verified)
+            assertTrue("Expected natural micro-texture flag", proof.isPhotorealistic)
+            assertEquals(1, proofCalls.get())
+            assertEquals(1, proofDownloadCalls.get())
+            assertTrue("Expected proof MP4 downloaded locally", File(proof.proofMp4Path).exists())
+            assertTrue("Expected >= 5s proof duration", proof.durationSec >= 5.0f)
+        } finally {
+            app.repository.updateWorkerSettings("", "")
+            server.stop(0)
+        }
     }
 }

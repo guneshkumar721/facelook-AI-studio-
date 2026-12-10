@@ -64,6 +64,7 @@ import com.example.data.remote.WorkerHealthResponse
 import com.example.data.remote.WorkerProofResponse
 import com.example.engine.FlCinemaEngine
 import com.example.engine.FlSceneIntelligence
+import com.example.ui.components.ColabNotebookDownloadCard
 import com.example.ui.components.GradientSectionBanner
 import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
@@ -337,6 +338,15 @@ fun CreateStudioScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (!photorealisticReadiness.ready) {
+            item(key = "colab_download_card_item") {
+                ColabNotebookDownloadCard(
+                    compact = true,
+                    modifier = Modifier.widthIn(max = 720.dp)
+                )
             }
         }
 

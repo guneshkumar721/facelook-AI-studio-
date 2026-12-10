@@ -177,18 +177,25 @@ data class WorkerProofRequest(
     val width: Int = 854,
     val height: Int = 480,
     val fps: Int = 24,
+    @Json(name = "duration_sec") val durationSec: Int = 5,
     @Json(name = "reference_image_base64") val referenceImageBase64: String? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class WorkerProofResponse(
+    @Json(name = "project_id") val projectId: String = "",
     val verified: Boolean = false,
     @Json(name = "is_photorealistic") val isPhotorealistic: Boolean = false,
     @Json(name = "backend_used") val backendUsed: String = "unavailable",
     @Json(name = "native_resolution") val nativeResolution: String = "0x0",
     @Json(name = "frame_count") val frameCount: Int = 0,
+    @Json(name = "duration_sec") val durationSec: Float = 0f,
+    val fps: Float = 0f,
     @Json(name = "texture_detail_score") val textureDetailScore: Float = 0f,
+    @Json(name = "flat_fill_ratio") val flatFillRatio: Float = 1f,
+    @Json(name = "mean_frame_delta") val meanFrameDelta: Float = 0f,
     @Json(name = "proof_mp4_path") val proofMp4Path: String = "",
+    @Json(name = "proof_video_url") val proofVideoUrl: String = "",
     val blockers: List<String> = emptyList(),
     val message: String = ""
 )
@@ -224,6 +231,13 @@ interface FlWorkerApi {
         @Header("Authorization") bearerToken: String,
         @Body request: WorkerProofRequest
     ): WorkerProofResponse
+
+    @Streaming
+    @GET("api/v1/proof/{projectId}/video")
+    suspend fun downloadProofVideo(
+        @Header("Authorization") bearerToken: String,
+        @Path("projectId") projectId: String
+    ): ResponseBody
 
     @POST("api/v1/generate")
     suspend fun generateUnified(
@@ -299,9 +313,9 @@ interface FlWorkerApi {
                 .add(KotlinJsonAdapterFactory())
                 .build()
             val client = OkHttpClient.Builder()
-                .connectTimeout(10, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .writeTimeout(60, TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(600, TimeUnit.SECONDS)
+                .writeTimeout(120, TimeUnit.SECONDS)
                 .build()
             return Retrofit.Builder()
                 .baseUrl(normalized)

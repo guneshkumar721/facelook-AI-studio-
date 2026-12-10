@@ -46,6 +46,7 @@ import com.example.data.local.TrainingJobEntity
 import com.example.data.model.HardwareCapabilities
 import com.example.data.preferences.StudioSettings
 import com.example.data.remote.WorkerHealthResponse
+import com.example.ui.components.ColabNotebookDownloadCard
 import com.example.ui.components.GradientSectionBanner
 import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
@@ -325,7 +326,7 @@ fun EngineLabScreen(
                                     }
                                 } else {
                                     Text(
-                                        text = "Photorealistic Live-Action Worker: Not Connected. Run fl_vision_engine on a CUDA GPU host (12–24 GB VRAM) with Wan-AI/Wan2.1-T2V-14B-Diffusers or THUDM/CogVideoX-5b set in FL_PHOTOREAL_T2V_MODEL.",
+                                        text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file Colab notebook below, run it on T4 GPU, and paste the Cloudflare HTTPS URL + Bearer Token above.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = AmberWarn,
                                         modifier = Modifier.testTag("worker_photoreal_status")
@@ -333,6 +334,12 @@ fun EngineLabScreen(
                                 }
                             }
                         }
+                    }
+
+                    item {
+                        ColabNotebookDownloadCard(
+                            modifier = Modifier.widthIn(max = 720.dp)
+                        )
                     }
 
                     item {
