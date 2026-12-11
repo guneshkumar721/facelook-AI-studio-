@@ -94,7 +94,7 @@ def sanitize_id(raw: str) -> str:
 
 
 class SlidingWindowRateLimiter:
-    def __init__(self, max_per_minute: int = 120):
+    def __init__(self, max_per_minute: int = 300):
         self.max_per_minute = max_per_minute
         self._hits: Dict[str, deque] = defaultdict(deque)
         self._lock = threading.Lock()
@@ -123,7 +123,7 @@ def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
 class WorkerRuntimeState:
     """Thread-safe job scheduler & persistent cross-window runner backed by disk checkpoints."""
 
-    def __init__(self, storage_dir: str, checkpoint_dir: str, expected_token: str, rate_limit: int = 120):
+    def __init__(self, storage_dir: str, checkpoint_dir: str, expected_token: str, rate_limit: int = 300):
         self.storage_dir = os.path.abspath(storage_dir)
         self.checkpoint_dir = os.path.abspath(checkpoint_dir)
         os.makedirs(self.storage_dir, exist_ok=True)
@@ -979,7 +979,7 @@ def create_app():
     storage_dir = os.environ.get("FL_STORAGE_DIR", "./fl_worker_storage")
     ckpt_dir = os.environ.get("FL_CHECKPOINT_DIR", "./checkpoints")
     expected_token = os.environ.get("FL_WORKER_TOKEN", "")
-    rate_limit = int(os.environ.get("FL_RATE_LIMIT_PER_MIN", "120"))
+    rate_limit = int(os.environ.get("FL_RATE_LIMIT_PER_MIN", "300"))
     state = WorkerRuntimeState(storage_dir, ckpt_dir, expected_token, rate_limit)
 
     app = FastAPI(title="FL-Vision Engine 1.0 Worker", version="1.0.0")

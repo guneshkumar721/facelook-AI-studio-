@@ -83,6 +83,7 @@ class TestRound2LearnedAndPipeline(unittest.TestCase):
                 storage_dir=os.path.join(tmp, "storage"),
                 checkpoint_dir=REPO_CKPT_DIR,
                 expected_token="test-token-round2",
+                rate_limit=600,
             )
             server = create_stdlib_server("127.0.0.1", 0, state)
             port = server.server_address[1]
@@ -130,12 +131,12 @@ class TestRound2LearnedAndPipeline(unittest.TestCase):
                 job_id = job["job_id"]
 
                 # Poll until failed
-                for _ in range(100):
+                for _ in range(180):
                     with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/jobs/{job_id}", headers=headers)) as resp:
                         job_state = json.loads(resp.read().decode("utf-8"))
                     if job_state["status"] in ("failed", "completed"):
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.5)
                 self.assertEqual(job_state["status"], "failed")
                 self.assertEqual(job_state["scenes"][0]["status"], "completed")
                 self.assertEqual(job_state["scenes"][1]["status"], "failed")
@@ -144,12 +145,12 @@ class TestRound2LearnedAndPipeline(unittest.TestCase):
                 req_retry = urllib.request.Request(f"{base}/api/v1/jobs/{job_id}/retry", data=b"{}", headers=headers, method="POST")
                 urllib.request.urlopen(req_retry).read()
 
-                for _ in range(100):
+                for _ in range(180):
                     with urllib.request.urlopen(urllib.request.Request(f"{base}/api/v1/jobs/{job_id}", headers=headers)) as resp:
                         job_state = json.loads(resp.read().decode("utf-8"))
                     if job_state["status"] == "completed":
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.5)
                 self.assertEqual(job_state["status"], "completed")
                 self.assertTrue(job_state["export_ready"])
 

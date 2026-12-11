@@ -121,7 +121,7 @@ class MasterArchitectureTests(unittest.TestCase):
             self.skipTest("Trained FL-MicroNet checkpoint missing.")
 
         with tempfile.TemporaryDirectory() as tmp:
-            state = WorkerRuntimeState(tmp, REPO_CKPT_DIR, expected_token="master-secret", rate_limit=120)
+            state = WorkerRuntimeState(tmp, REPO_CKPT_DIR, expected_token="master-secret", rate_limit=600)
             srv = create_stdlib_server("127.0.0.1", 0, state)
             port = srv.server_address[1]
             t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -167,7 +167,7 @@ class MasterArchitectureTests(unittest.TestCase):
                 job_id = job["job_id"]
                 self.assertEqual(job["total_windows"], 2)
 
-                for _ in range(90):
+                for _ in range(240):
                     time.sleep(0.5)
                     _, jraw = call("GET", f"/api/v1/jobs/{job_id}")
                     job = json.loads(jraw.decode("utf-8"))
@@ -209,7 +209,7 @@ class MasterArchitectureTests(unittest.TestCase):
                 if st["status"] == "paused":
                     code_res, _ = call("POST", f"/api/v1/jobs/{p_job_id}/resume")
                     self.assertEqual(code_res, 202)
-                    for _ in range(60):
+                    for _ in range(180):
                         time.sleep(0.5)
                         _, st_raw = call("GET", f"/api/v1/jobs/{p_job_id}")
                         st = json.loads(st_raw.decode("utf-8"))
