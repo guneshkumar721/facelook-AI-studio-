@@ -1,6 +1,6 @@
 """
 FL-Scene Intelligence: Story Understanding, Automatic Storyboard, Scene Decomposition,
-Character Continuity, Transitions, and Duration Planning (1 to 30 minutes = up to 150 scenes).
+Character Continuity, Transitions, and Duration Planning (1 to 180 minutes / 3 hours = up to 900 scenes).
 """
 
 from dataclasses import dataclass, asdict
@@ -10,7 +10,7 @@ import re
 from typing import Dict, List
 
 
-SUPPORTED_DURATIONS_MIN = (1, 5, 10, 15, 20, 30)
+SUPPORTED_DURATIONS_MIN = (1, 5, 10, 15, 20, 30, 45, 60, 90, 120, 150, 180)
 
 
 @dataclass
@@ -53,8 +53,8 @@ class StoryboardPlan:
 class FLSceneIntelligence:
     """
     Deterministic, zero-cost, offline-capable FaceLook story decomposition engine.
-    Splits any user narrative into temporally ordered 12s (or custom duration) scenes
-    with persistent character/palette continuity tokens across up to 150 scenes (30 min).
+    Splits any user narrative into temporally ordered 12s-30s scenes with persistent
+    character/palette continuity tokens across up to 180 minutes (3-hour feature films).
     """
 
     CAMERA_CYCLE = [
@@ -87,10 +87,11 @@ class FLSceneIntelligence:
         clean_prompt = " ".join(prompt.strip().split())
         if not clean_prompt:
             raise ValueError("Prompt must not be empty.")
-        if scene_duration_sec < 4 or scene_duration_sec > 20:
-            raise ValueError("scene_duration_sec must be between 4 and 20 seconds.")
+        if scene_duration_sec < 4 or scene_duration_sec > 30:
+            raise ValueError("scene_duration_sec must be between 4 and 30 seconds.")
 
-        total_seconds = max(1, target_minutes) * 60
+        safe_minutes = max(1, min(180, int(target_minutes)))
+        total_seconds = safe_minutes * 60
         scene_count = max(1, math.ceil(total_seconds / scene_duration_sec))
 
         # Build deterministic continuity anchor from prompt keywords so characters & palette stay consistent

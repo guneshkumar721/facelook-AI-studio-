@@ -72,7 +72,9 @@ fun LibraryScreen(
     onDeleteProject: (String) -> Unit,
     onShowMessage: (String) -> Unit,
     onCleanupTemp: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    workerConfigured: Boolean = false,
+    onOpenEngineCompute: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val usedMb = usedStorageBytes / (1024f * 1024f)
@@ -167,7 +169,9 @@ fun LibraryScreen(
                             } else {
                                 onOpenTimeline(project.id)
                             }
-                        }
+                        },
+                        workerConfigured = workerConfigured,
+                        onConnectGpuClick = onOpenEngineCompute
                     )
 
                     FlowRow(

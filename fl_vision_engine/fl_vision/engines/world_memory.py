@@ -1,6 +1,6 @@
 """
 FL-World Memory: Persistent Cross-Window Scene, Character, Palette, and Lighting State.
-Maintains visual world consistency across long continuous generations (up to 30 minutes).
+Maintains visual world consistency across feature-length continuous generations (up to 180 minutes / 3 hours).
 """
 
 from dataclasses import dataclass, asdict, field

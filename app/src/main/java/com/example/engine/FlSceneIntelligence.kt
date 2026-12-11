@@ -11,7 +11,7 @@ import kotlin.math.min
 /**
  * FL-Scene Intelligence:
  * Bridges user prompts to FlDirectorEngine (AI Director, Casting, Dialogue, Acting, Cinematography)
- * and decomposes up to 30-minute films into temporally anchored SceneEntity records.
+ * and decomposes up to 180-minute (3-hour) films into temporally anchored SceneEntity records.
  */
 class FlSceneIntelligence {
 
@@ -38,22 +38,30 @@ class FlSceneIntelligence {
         selectedMinutes: Int,
         title: String = ""
     ): Int {
-        val safeSelected = selectedMinutes.coerceIn(1, 30)
+        val safeSelected = selectedMinutes.coerceIn(1, 180)
         // If user already chose >1m explicitly in UI, respect their choice
         if (safeSelected > 1) return safeSelected
         val combined = "$title $prompt".lowercase()
-        val secMatch = Regex("\\b(\\d{2,4})\\s*-?\\s*(?:sec|second|seconds|s)\\b").find(combined)
+        val hrMatch = Regex("\\b(\\d{1,2})\\s*-?\\s*(?:hr|hrs|hour|hours|ghanta|ghante)\\b").find(combined)
+        val minMatch = Regex("\\b(\\d{1,3})\\s*-?\\s*(?:min|minute|minutes|minut|m)\\b").find(combined)
+        if (hrMatch != null) {
+            val hrs = hrMatch.groupValues[1].toIntOrNull()
+            if (hrs != null && hrs in 1..3) {
+                val extraMins = minMatch?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 1..59 } ?: 0
+                return (hrs * 60 + extraMins).coerceIn(1, 180)
+            }
+        }
+        if (minMatch != null) {
+            val mins = minMatch.groupValues[1].toIntOrNull()
+            if (mins != null && mins in 2..180) {
+                return mins
+            }
+        }
+        val secMatch = Regex("\\b(\\d{2,5})\\s*-?\\s*(?:sec|second|seconds|s)\\b").find(combined)
         if (secMatch != null) {
             val secs = secMatch.groupValues[1].toIntOrNull()
             if (secs != null && secs >= 60) {
-                return ceil(secs / 60.0).toInt().coerceIn(1, 30)
-            }
-        }
-        val minMatch = Regex("\\b(\\d{1,2})\\s*-?\\s*(?:min|minute|minutes|m)\\b").find(combined)
-        if (minMatch != null) {
-            val mins = minMatch.groupValues[1].toIntOrNull()
-            if (mins != null && mins in 2..30) {
-                return mins
+                return ceil(secs / 60.0).toInt().coerceIn(1, 180)
             }
         }
         return safeSelected
@@ -71,7 +79,7 @@ class FlSceneIntelligence {
     ): Pair<FlDirectorEngine.DirectorScreenplay, List<SceneEntity>> {
         val cleanPrompt = prompt.trim().replace(Regex("\\s+"), " ")
         require(cleanPrompt.isNotEmpty()) { "Prompt cannot be empty." }
-        val safeSceneDur = sceneDurationSec.coerceIn(4, 20)
+        val safeSceneDur = sceneDurationSec.coerceIn(4, 30)
         val safeMinutes = resolveRequestedTargetMinutes(cleanPrompt, targetMinutes, title)
         val totalSeconds = safeMinutes * 60
         val sceneCount = max(1, ceil(totalSeconds.toDouble() / safeSceneDur.toDouble()).toInt())

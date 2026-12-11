@@ -176,8 +176,9 @@ class WorkerRuntimeState:
             "learned_model_ready": self.get_active_learned_checkpoint() is not None,
             "supported_resolutions": get_supported_resolutions(has_dit or photoreal_status.ready, caps.gpu_available, caps.vram_mb),
             "supported_fps": [24, 25, 30, 60],
-            "max_duration_minutes": 30,
+            "max_duration_minutes": 180,
             "budget_1080p_30m": estimate_1080p_budget(1800, 24).to_dict(),
+            "budget_1080p_180m": estimate_1080p_budget(10800, 24).to_dict(),
             "active_i2v_engine": active_i2v,
             "neural_i2v_ready": neural_i2v_ready,
             "photorealistic_ready": photoreal_status.ready,
@@ -269,8 +270,8 @@ class WorkerRuntimeState:
         if len(prompt) < 3 or len(prompt) > 4000:
             raise ValueError("Prompt must be between 3 and 4000 characters.")
         mode = str(body.get("mode", "text2video"))
-        target_minutes = max(1, min(30, int(body.get("target_minutes", 1))))
-        scene_duration_sec = max(4, min(20, int(body.get("scene_duration_sec", 12))))
+        target_minutes = max(1, min(180, int(body.get("target_minutes", 1))))
+        scene_duration_sec = max(4, min(30, int(body.get("scene_duration_sec", 12))))
         visual_style = str(body.get("visual_style", "Cinematic Realism"))
 
         plan = self.scene_intel.plan_storyboard(
@@ -293,7 +294,7 @@ class WorkerRuntimeState:
                     continuity_anchor=str(sc.get("continuity_anchor", plan.scenes[0].continuity_anchor)),
                     camera_motion=str(sc.get("camera_motion", "dolly_movement")),
                     transition_in=str(sc.get("transition_in", "crossfade")),
-                    duration_sec=max(2, min(20, int(sc.get("duration_sec", 4)))),
+                    duration_sec=max(2, min(30, int(sc.get("duration_sec", 4)))),
                     subtitle_text=str(sc.get("subtitle_text", title))[:200],
                 )
                 for idx, sc in enumerate(custom_scenes)
@@ -350,10 +351,10 @@ class WorkerRuntimeState:
         if not require_photorealistic:
             self._validate_resolution_gate(export_width, export_height)
 
-        target_minutes = max(1, min(30, int(body.get("target_minutes", 1))))
+        target_minutes = max(1, min(180, int(body.get("target_minutes", 1))))
         total_duration_sec = int(body.get("total_duration_sec", target_minutes * 60))
-        total_duration_sec = max(2, min(1800, total_duration_sec))
-        window_sec = max(2, min(20, int(body.get("window_sec", 8))))
+        total_duration_sec = max(2, min(10800, total_duration_sec))
+        window_sec = max(2, min(30, int(body.get("window_sec", 8))))
         max_windows_override = body.get("max_windows_override")
         if max_windows_override is not None:
             max_windows_override = int(max_windows_override)

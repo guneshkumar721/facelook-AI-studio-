@@ -325,6 +325,67 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
             os.chdir(orig_cwd)
             os.sys.path[:] = orig_sys_path
 
+    def test_feature_length_over_30_minutes_up_to_180_minutes_supported(self) -> None:
+        from fl_vision.engines.long_context import FLLongContext
+        from fl_vision.engines.scene_intelligence import FLSceneIntelligence
+        from fl_vision.engines.hd_pipeline import estimate_1080p_budget
+
+        intel = FLSceneIntelligence()
+        plan_120 = intel.plan_storyboard(
+            project_id="bollywood_2hr",
+            title="Mohabbat Ki Kahani",
+            prompt="Hero and heroine reunite across snow mountains and Mumbai rain.",
+            target_minutes=120,
+            scene_duration_sec=12,
+            visual_style="Photorealistic Bollywood Live-Action",
+        )
+        self.assertEqual(len(plan_120.scenes), 600)
+        self.assertEqual(sum(s.duration_sec for s in plan_120.scenes), 7200)
+
+        plan_180 = intel.plan_storyboard(
+            project_id="bollywood_3hr",
+            title="Dastaan",
+            prompt="Epic 3 hour Bollywood cinema journey.",
+            target_minutes=180,
+            scene_duration_sec=30,
+            visual_style="Photorealistic Bollywood Live-Action",
+        )
+        self.assertEqual(len(plan_180.scenes), 360)
+        self.assertEqual(sum(s.duration_sec for s in plan_180.scenes), 10800)
+
+        long_ctx = FLLongContext()
+        windows = long_ctx.build_window_plan(
+            prompt="Hero rides motorcycle across neon bridge into dawn.",
+            total_duration_sec=10800,
+            window_sec=30,
+        )
+        self.assertEqual(len(windows), 360)
+        self.assertEqual(windows[-1].end_sec, 10800.0)
+
+        budget_180 = estimate_1080p_budget(10800, 24)
+        self.assertEqual(budget_180.total_frames, 259200)
+
+        code_h, health = self._request("GET", "/api/v1/health")
+        self.assertEqual(code_h, 200)
+        self.assertEqual(health.get("max_duration_minutes"), 180)
+        self.assertIn("budget_1080p_180m", health)
+
+        code_sb, sb = self._request(
+            "POST",
+            "/api/v1/storyboard",
+            {
+                "project_id": "sb_120m",
+                "title": "Two Hour Film",
+                "prompt": "Photorealistic Bollywood family drama.",
+                "mode": "story2video",
+                "target_minutes": 120,
+                "scene_duration_sec": 12,
+                "visual_style": "Photorealistic Bollywood Live-Action",
+            },
+        )
+        self.assertEqual(code_sb, 200)
+        self.assertEqual(sb["scene_count"], 600)
+
 
 if __name__ == "__main__":
     unittest.main()

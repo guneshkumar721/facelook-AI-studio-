@@ -67,18 +67,27 @@ fun EngineLabScreen(
     onTestWorkerConnection: () -> Unit,
     onRefreshHardware: () -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    selectedTab: Int = 0,
+    onSelectTab: ((Int) -> Unit)? = null
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var activeTab by remember { mutableIntStateOf(selectedTab) }
+    LaunchedEffect(selectedTab) {
+        activeTab = selectedTab
+    }
+    fun selectTab(index: Int) {
+        activeTab = index
+        onSelectTab?.invoke(index)
+    }
 
     Column(modifier = modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-        TabRow(selectedTabIndex = selectedTab, modifier = Modifier.widthIn(max = 760.dp)) {
-            Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Models") })
-            Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Training") })
-            Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Compute & Settings") })
+        TabRow(selectedTabIndex = activeTab, modifier = Modifier.widthIn(max = 760.dp)) {
+            Tab(selected = activeTab == 0, onClick = { selectTab(0) }, text = { Text("Models") })
+            Tab(selected = activeTab == 1, onClick = { selectTab(1) }, text = { Text("Training") })
+            Tab(selected = activeTab == 2, onClick = { selectTab(2) }, text = { Text("Compute & Settings") })
         }
 
-        when (selectedTab) {
+        when (activeTab) {
             0 -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -222,7 +231,7 @@ fun EngineLabScreen(
                 }
 
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().testTag("engine_compute_list"),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally

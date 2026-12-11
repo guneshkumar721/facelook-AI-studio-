@@ -139,14 +139,14 @@ class VisionRepository(
             updatedAt = now
         )
         db.projectDao().upsertProject(project)
-        db.sceneDao().upsertScenes(scenes)
+        scenes.chunked(50).forEach { batch -> db.sceneDao().upsertScenes(batch) }
         logJob(
             projectId = projectId,
             jobType = "storyboard",
             computeTarget = "FL-Director + FL-Scene Intelligence",
             status = "completed",
             progress = 1f,
-            message = "Directed ${screenplay.cast.size} cast & ${scenes.size} scenes (${targetMinutes}m @ ${sceneDurationSec}s/scene, ${screenplay.genre})"
+            message = "Directed ${screenplay.cast.size} cast & ${scenes.size} scenes (${resolvedMinutes}m @ ${sceneDurationSec}s/scene, ${screenplay.genre})"
         )
         projectId
     }
@@ -868,7 +868,7 @@ class VisionRepository(
             var cancelSent = false
             var polls = 0
             var transientPollErrors = 0
-            while (jobState.status !in listOf("completed", "failed", "paused", "cancelled") && polls < 2400) {
+            while (jobState.status !in listOf("completed", "failed", "paused", "cancelled") && polls < 28800) {
                 if (shouldCancel() && !cancelSent) {
                     jobState = api.cancelJob(bearer, jobState.jobId)
                     cancelSent = true
@@ -1370,7 +1370,7 @@ class VisionRepository(
             val remote = remoteById[sc.id]
             if (remote != null) sc.copy(status = remote.status) else sc
         }
-        db.sceneDao().upsertScenes(updated)
+        updated.chunked(50).forEach { batch -> db.sceneDao().upsertScenes(batch) }
         db.projectDao().upsertProject(
             project.copy(
                 completedScenes = jobState.completedScenes,

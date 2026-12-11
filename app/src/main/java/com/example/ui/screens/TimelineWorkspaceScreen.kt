@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -102,6 +103,7 @@ fun TimelineWorkspaceScreen(
     onRunLearnedWorker: (String, Boolean) -> Unit,
     onGoCreate: () -> Unit,
     onOpenVideoPlayer: (String) -> Unit = {},
+    onOpenEngineCompute: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (project == null) {
@@ -295,19 +297,40 @@ fun TimelineWorkspaceScreen(
                             .semantics(mergeDescendants = true) {}
                             .testTag("error_diagnostics_card")
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.Warning, contentDescription = null, tint = CoralError, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = activeError,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CoralError,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = null, tint = CoralError, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = activeError,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CoralError,
+                                    maxLines = 5,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!workerConfigured && (
+                                    activeError.contains("Anti-Cartoon Guard", ignoreCase = true) ||
+                                        activeError.contains("GPU", ignoreCase = true) ||
+                                        activeError.contains("FL-DiT", ignoreCase = true)
+                                    )
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenEngineCompute,
+                                    border = BorderStroke(1.dp, CyanPulse.copy(alpha = 0.7f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("timeline_connect_gpu_btn")
+                                ) {
+                                    Text("Open Colab GPU Worker Setup", color = CyanPulse)
+                                }
+                            }
                         }
                     }
                 }

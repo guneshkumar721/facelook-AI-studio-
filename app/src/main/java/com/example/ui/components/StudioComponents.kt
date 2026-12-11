@@ -7,10 +7,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
@@ -27,6 +31,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,6 +80,9 @@ fun StudioBadge(
             text = text,
             color = accentColor,
             style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }
@@ -107,16 +115,22 @@ fun StatusPill(statusId: String) {
         Text(
             text = status.label,
             style = MaterialTheme.typography.labelSmall,
-            color = color
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectSummaryCard(
     project: ProjectEntity,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    workerConfigured: Boolean = false,
+    onConnectGpuClick: (() -> Unit)? = null
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val modeLabel = ProjectMode.fromId(project.mode).label
@@ -178,10 +192,10 @@ fun ProjectSummaryCard(
                         .height(74.dp)
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         StudioBadge(text = modeLabel, accentColor = IndigoLuminous)
                         StatusPill(statusId = project.status)
@@ -286,10 +300,35 @@ fun ProjectSummaryCard(
                     text = "Error: ${project.errorMessage}",
                     style = MaterialTheme.typography.labelSmall,
                     color = CoralError,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.testTag("project_error_summary_${project.id}")
                 )
+                val needsGpuSetup = !workerConfigured && onConnectGpuClick != null && (
+                    project.errorMessage.contains("Anti-Cartoon Guard", ignoreCase = true) ||
+                        project.errorMessage.contains("GPU", ignoreCase = true) ||
+                        project.errorMessage.contains("FL-DiT", ignoreCase = true)
+                    )
+                if (needsGpuSetup) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { onConnectGpuClick?.invoke() },
+                        border = BorderStroke(1.dp, CyanPulse.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("connect_gpu_card_btn_${project.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudUpload,
+                            contentDescription = "Connect Colab GPU Worker",
+                            tint = CyanPulse,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Connect Colab GPU Worker", color = CyanPulse)
+                    }
+                }
             }
         }
     }

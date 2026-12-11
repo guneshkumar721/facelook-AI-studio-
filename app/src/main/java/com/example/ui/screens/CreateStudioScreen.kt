@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -82,6 +83,7 @@ fun CreateStudioScreen(
     photorealisticProof: WorkerProofResponse? = null,
     isBusy: Boolean,
     onRunActorProof: (String) -> Unit = {},
+    onOpenEngineCompute: () -> Unit = {},
     onGenerateContinuousFilm: (
         title: String,
         prompt: String,
@@ -336,6 +338,15 @@ fun CreateStudioScreen(
                                 color = AmberWarn
                             )
                         }
+                        Button(
+                            onClick = onOpenEngineCompute,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("open_gpu_setup_from_create_btn")
+                        ) {
+                            Text("Open Colab GPU Worker Setup")
+                        }
                     }
                 }
             }
@@ -386,14 +397,14 @@ fun CreateStudioScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Project Length: $targetMinutes min (${targetMinutes * 60}s • $estimatedScenes scenes @ ${sceneDurationSec}s)",
+                        text = "Project Length: $targetMinutes min (${targetMinutes * 60}s • $estimatedScenes scenes @ ${sceneDurationSec}s • up to 180m / 3 hr)",
                         style = MaterialTheme.typography.titleMedium
                     )
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf(1, 2, 3, 5, 10, 15, 20, 30).forEach { mins ->
+                        listOf(1, 3, 5, 10, 15, 30, 45, 60, 90, 120, 150, 180).forEach { mins ->
                             FilterChip(
                                 selected = targetMinutes == mins,
                                 onClick = {
@@ -408,23 +419,23 @@ fun CreateStudioScreen(
                     Slider(
                         value = targetMinutes.toFloat(),
                         onValueChange = {
-                            targetMinutes = it.toInt().coerceIn(1, 30)
+                            targetMinutes = it.toInt().coerceIn(1, 180)
                             userPickedDuration = true
                         },
-                        valueRange = 1f..30f,
-                        steps = 28,
+                        valueRange = 1f..180f,
+                        steps = 0,
                         modifier = Modifier.testTag("project_duration_slider")
                     )
 
                     Text(
-                        text = "Scene Duration: ${sceneDurationSec}s per clip",
+                        text = "Scene / Window Duration: ${sceneDurationSec}s per clip (4s–30s)",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Slider(
                         value = sceneDurationSec.toFloat(),
-                        onValueChange = { sceneDurationSec = it.toInt() },
-                        valueRange = 4f..20f,
-                        steps = 15,
+                        onValueChange = { sceneDurationSec = it.toInt().coerceIn(4, 30) },
+                        valueRange = 4f..30f,
+                        steps = 25,
                         modifier = Modifier.testTag("scene_duration_slider")
                     )
                 }

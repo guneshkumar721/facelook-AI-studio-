@@ -66,6 +66,7 @@ fun DashboardScreen(
     onOpenProject: (String) -> Unit,
     onOpenVideoPlayer: (String) -> Unit = onOpenProject,
     onOpenEngineLab: () -> Unit,
+    onOpenEngineCompute: () -> Unit = onOpenEngineLab,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -156,13 +157,13 @@ fun DashboardScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 QuickModeCard(
-                    title = "Long-Form Cinema Studio (Up to 30 Minutes)",
-                    subtitle = "FL-Scene Intelligence • Up to 150 scenes x 12s • Resumable MP4 assembly",
+                    title = "Feature-Length Cinema Studio (Up to 180 Min / 3 Hr)",
+                    subtitle = "FL-Scene Intelligence • Up to 900 scenes • Resumable >30m–180m MP4 assembly",
                     icon = Icons.Default.MovieCreation,
                     accent = VioletAccent,
                     tag = "dash_long_video_btn",
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { onLaunchCreate(ProjectMode.STORY_TO_VIDEO, 30) }
+                    onClick = { onLaunchCreate(ProjectMode.STORY_TO_VIDEO, 60) }
                 )
             }
         }
@@ -173,7 +174,7 @@ fun DashboardScreen(
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
                     .testTag("dash_hardware_card")
-                    .clickable(onClick = onOpenEngineLab),
+                    .clickable(onClick = onOpenEngineCompute),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f))
             ) {
@@ -197,7 +198,7 @@ fun DashboardScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (workerConfigured) "Compute: On-Device + Self-Hosted Worker" else "Compute: On-Device FL-Tiny Baseline",
+                            text = if (workerConfigured) "Compute: On-Device + Self-Hosted GPU Worker" else "Compute: On-Device CPU (Colab GPU Not Connected)",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Spacer(Modifier.height(2.dp))
@@ -206,6 +207,14 @@ fun DashboardScreen(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (!workerConfigured) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Tap here to connect free Google Colab T4 GPU for real Bollywood actors",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanPulse
+                            )
+                        }
                     }
                 }
             }
@@ -241,6 +250,8 @@ fun DashboardScreen(
                     onClick = {
                         if (hasMp4) onOpenVideoPlayer(project.id) else onOpenProject(project.id)
                     },
+                    workerConfigured = workerConfigured,
+                    onConnectGpuClick = onOpenEngineCompute,
                     modifier = Modifier.widthIn(max = 720.dp)
                 )
             }

@@ -59,4 +59,64 @@ class FlSceneIntelligenceTest {
         assertEquals(CameraMotionPreset.ORBIT_SUBTLE, CameraMotionPreset.fromId("orbit_subtle"))
         assertEquals(CameraMotionPreset.DOLLY_IN, CameraMotionPreset.fromId("unknown_id"))
     }
+
+    @Test
+    fun `decompose feature length films over 30 minutes up to 180 minutes`() {
+        val scenes120 = intel.decomposeStoryboard(
+            projectId = "fl_test120",
+            prompt = "A grand Bollywood family saga spanning generations across Mumbai and Ladakh.",
+            targetMinutes = 120,
+            sceneDurationSec = 12,
+            visualStyle = "Photorealistic Bollywood Live-Action",
+            preferredCamera = CameraMotionPreset.DOLLY_MOVEMENT
+        )
+        assertEquals(600, scenes120.size)
+        assertEquals(7200, scenes120.sumOf { it.durationSec })
+        assertEquals(0, scenes120.first().sceneIndex)
+        assertEquals(599, scenes120.last().sceneIndex)
+
+        val scenes180 = intel.decomposeStoryboard(
+            projectId = "fl_test180",
+            prompt = "An epic 3 hour Bollywood musical drama from sunrise to midnight.",
+            targetMinutes = 180,
+            sceneDurationSec = 30,
+            visualStyle = "Photorealistic Bollywood Live-Action",
+            preferredCamera = null
+        )
+        assertEquals(360, scenes180.size)
+        assertEquals(10800, scenes180.sumOf { it.durationSec })
+        assertEquals(1, scenes180.map { it.continuityAnchor }.toSet().size)
+    }
+
+    @Test
+    fun `resolveRequestedTargetMinutes parses hours and over 30 minute Hinglish prompts`() {
+        assertEquals(
+            120,
+            intel.resolveRequestedTargetMinutes(
+                prompt = "Create a 2 hours Bollywood action drama film",
+                selectedMinutes = 1
+            )
+        )
+        assertEquals(
+            90,
+            intel.resolveRequestedTargetMinutes(
+                prompt = "Ek 90 minut ki real Bollywood film banao",
+                selectedMinutes = 1
+            )
+        )
+        assertEquals(
+            90,
+            intel.resolveRequestedTargetMinutes(
+                prompt = "Ek 1 hr 30 min ki Bollywood cinema movie",
+                selectedMinutes = 1
+            )
+        )
+        assertEquals(
+            45,
+            intel.resolveRequestedTargetMinutes(
+                prompt = "Short romantic scene",
+                selectedMinutes = 45
+            )
+        )
+    }
 }

@@ -1,6 +1,6 @@
 {
   "name": "FaceLook Vision",
-  "description": "FaceLook VISION AI (FL-Vision Engine 1.0) — Independent zero-budget AI video studio for text-to-video, image-to-video, storyboarding, and long-form MP4 production up to 30 minutes.",
+  "description": "FaceLook VISION AI (FL-Vision Engine 1.0) — Independent zero-budget AI video studio for text-to-video, image-to-video, storyboarding, and feature-length MP4 production up to 180 minutes (3 hours).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

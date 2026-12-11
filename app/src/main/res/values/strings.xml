@@ -8,12 +8,12 @@
     <string name="nav_library">Library</string>
     <string name="hero_badge">FL-VISION ENGINE 1.0</string>
     <string name="hero_title">Independent AI Video Studio</string>
-    <string name="hero_description">Own your pipeline: FL-Scene Intelligence, FL-Text2Video, FL-Image2Video, FL-Voice, and FL-Render up to 30 minutes.</string>
+    <string name="hero_description">Own your pipeline: FL-Scene Intelligence, FL-Text2Video, FL-Image2Video, FL-Voice, and FL-Render up to 180 minutes (3 hours).</string>
     <string name="action_new_text_video">Text-to-Video</string>
     <string name="action_new_image_video">Image-to-Video</string>
-    <string name="action_long_video_studio">Long Video (30m)</string>
+    <string name="action_long_video_studio">Long Video (180m)</string>
     <string name="action_generate_storyboard">Generate Storyboard</string>
     <string name="action_render_mp4">Render MP4</string>
     <string name="empty_projects_title">No FaceLook Projects Yet</string>
-    <string name="empty_projects_hint">Start a Text-to-Video, Image-to-Video, or 30-Minute Long-Form film using FL-Scene Intelligence.</string>
+    <string name="empty_projects_hint">Start a Text-to-Video, Image-to-Video, or Feature-Length (up to 180-Minute) film using FL-Scene Intelligence.</string>
 </resources>

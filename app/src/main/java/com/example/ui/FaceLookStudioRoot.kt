@@ -98,6 +98,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
     var draftMode by rememberSaveable { mutableStateOf(ProjectMode.TEXT_TO_VIDEO) }
     var draftMinutes by rememberSaveable { mutableIntStateOf(1) }
     var isPlayerFullscreen by rememberSaveable { mutableStateOf(false) }
+    var engineTabIndex by rememberSaveable { mutableIntStateOf(0) }
 
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -124,6 +125,11 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    fun openEngineComputeTab() {
+        engineTabIndex = 2
+        navigateToTopTab(StudioDestination.ENGINE)
     }
 
     fun openProjectTimeline(projectId: String) {
@@ -227,7 +233,8 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 },
                                 onOpenProject = ::openProjectTimeline,
                                 onOpenVideoPlayer = ::openVideoPlayer,
-                                onOpenEngineLab = { navigateToTopTab(StudioDestination.ENGINE) }
+                                onOpenEngineLab = { navigateToTopTab(StudioDestination.ENGINE) },
+                                onOpenEngineCompute = ::openEngineComputeTab
                             )
                         }
                         composable(StudioDestination.CREATE.route) {
@@ -239,6 +246,7 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 photorealisticProof = photorealisticProof,
                                 isBusy = isBusy,
                                 onRunActorProof = { p -> viewModel.runShortActorVisualProof(promptOverride = p) },
+                                onOpenEngineCompute = ::openEngineComputeTab,
                                 onGenerateContinuousFilm = { title, prompt, mode, mins, scDur, res, ar, style, lang, mood, img, cam, fps, grade, ambient ->
                                     viewModel.createAndAutoGenerateFilm(
                                         title = title,
@@ -302,7 +310,8 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onRenderFinalMp4 = { viewModel.renderFinalMp4(it) },
                                 onRunLearnedWorker = { pid, retry -> viewModel.runLearnedWorkerPipeline(pid, retry) },
                                 onGoCreate = { navigateToTopTab(StudioDestination.CREATE) },
-                                onOpenVideoPlayer = ::openVideoPlayer
+                                onOpenVideoPlayer = ::openVideoPlayer,
+                                onOpenEngineCompute = ::openEngineComputeTab
                             )
                         }
                         composable(StudioDestination.ENGINE.route) {
@@ -317,7 +326,9 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onSaveWorkerSettings = { url, tok -> viewModel.saveWorkerSettings(url, tok) },
                                 onTestWorkerConnection = { viewModel.testWorkerConnection() },
                                 onRefreshHardware = { viewModel.refreshTelemetry() },
-                                onToggleDarkTheme = { viewModel.toggleDarkTheme(it) }
+                                onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
+                                selectedTab = engineTabIndex,
+                                onSelectTab = { engineTabIndex = it }
                             )
                         }
                         composable(StudioDestination.LIBRARY.route) {
@@ -331,7 +342,9 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onExportProjectMp4 = { pid, destUri -> viewModel.exportProjectMp4(pid, destUri) },
                                 onDeleteProject = { viewModel.deleteProject(it) },
                                 onShowMessage = { viewModel.showMessage(it) },
-                                onCleanupTemp = { viewModel.cleanupTempFiles() }
+                                onCleanupTemp = { viewModel.cleanupTempFiles() },
+                                workerConfigured = settings.workerBaseUrl.isNotBlank(),
+                                onOpenEngineCompute = ::openEngineComputeTab
                             )
                         }
                         composable(

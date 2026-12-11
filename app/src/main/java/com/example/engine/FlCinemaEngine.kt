@@ -169,11 +169,11 @@ object FlCinemaEngine {
         targetResolution: ResolutionPreset
     ): String {
         return buildString {
-            append("STOPPED BEFORE RENDER (Anti-Cartoon Guard): '$visualStyle' @ ${targetResolution.label} requires a verified photorealistic GPU video-diffusion model.\n")
+            append("STOPPED BEFORE RENDER (Anti-Cartoon Guard): '$visualStyle' @ ${targetResolution.label} requires a connected CUDA GPU Worker (phone CPU/RAM cannot render live-action actors). Open Engine -> Compute & Settings or tap Connect Colab GPU Worker.\n")
             append("Active backend: ${readiness.activeBackend}.\n")
             append("Missing requirements:\n")
             readiness.blockers.forEach { b -> append("• $b\n") }
-            append("• Zero-budget path: Host `fl_vision_engine` on a free/low-cost CUDA GPU node (Colab T4/L4, Kaggle, or local RTX >=12 GB VRAM) with open-weights Wan2.1/CogVideoX models, or explicitly switch Visual Style to a '2.5D Structural Test' preset for non-photorealistic previewing.")
+            append("• Free Colab T4 GPU path: Download FaceLook_Colab_GPU_Worker.ipynb inside this app, run Steps 1–6 on Google Colab (T4 GPU), paste the URL & Token into Engine -> Compute & Settings, or switch Visual Style to '2.5D Structural Test' for local previewing.")
         }.trim()
     }
 

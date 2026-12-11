@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ProjectEntity
 import com.example.engine.VideoMediaInspector
@@ -144,38 +145,41 @@ fun ProjectVideoThumbnail(
             }
         }
 
-        Row(
+        Surface(
+            color = ObsidianVoid.copy(alpha = 0.85f),
+            shape = RoundedCornerShape(6.dp),
+            border = BorderStroke(0.5.dp, CyanPulse.copy(alpha = 0.45f)),
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .align(Alignment.TopStart)
+                .padding(5.dp)
         ) {
+            Text(
+                text = resolutionLabel.ifBlank { project.resolutionLabel },
+                style = MaterialTheme.typography.labelSmall,
+                color = CyanPulse,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+            )
+        }
+        if (durationMs > 0L) {
             Surface(
-                color = ObsidianVoid.copy(alpha = 0.82f),
+                color = ObsidianVoid.copy(alpha = 0.85f),
                 shape = RoundedCornerShape(6.dp),
-                border = BorderStroke(0.5.dp, CyanPulse.copy(alpha = 0.4f))
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(5.dp)
             ) {
                 Text(
-                    text = resolutionLabel.ifBlank { project.resolutionLabel },
+                    text = VideoMediaInspector.formatPlaybackTime(durationMs),
                     style = MaterialTheme.typography.labelSmall,
-                    color = CyanPulse,
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                 )
-            }
-            if (durationMs > 0L) {
-                Surface(
-                    color = ObsidianVoid.copy(alpha = 0.82f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = VideoMediaInspector.formatPlaybackTime(durationMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                    )
-                }
             }
         }
     }

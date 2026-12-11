@@ -97,7 +97,8 @@ data class WorkerHealthResponse(
     @Json(name = "i2v_backends") val i2vBackends: List<WorkerI2vBackendDto> = emptyList(),
     @Json(name = "photorealistic_ready") val photorealisticReady: Boolean = false,
     @Json(name = "photorealistic_backend") val photorealisticBackend: String = "unavailable",
-    @Json(name = "photorealistic_missing") val photorealisticMissing: List<String> = emptyList()
+    @Json(name = "photorealistic_missing") val photorealisticMissing: List<String> = emptyList(),
+    @Json(name = "max_duration_minutes") val maxDurationMinutes: Int = 180
 )
 
 @JsonClass(generateAdapter = true)

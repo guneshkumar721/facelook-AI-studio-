@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.SceneEntity
@@ -24,8 +25,10 @@ import com.example.engine.FlCharacterStageRenderer
 import com.example.engine.FlCinemaEngine
 import com.example.engine.FlDirectorEngine
 import com.example.engine.FlRenderEngine
+import com.example.engine.FlVoiceAndSubtitleEngine
 import com.example.engine.I2vMotionValidator
 import com.sun.net.httpserver.HttpServer
+import java.io.RandomAccessFile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -332,5 +335,82 @@ class PhotorealisticBollywoodGateTest {
             app.repository.updateWorkerSettings("", "")
             server.stop(0)
         }
+    }
+
+    @Test
+    fun `streaming wav synthesis supports over 30 minutes without allocating full-film float array`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        val voiceEngine = FlVoiceAndSubtitleEngine(app)
+        val outWav = File(app.cacheDir, "feature_31m_stream_test.wav").apply { delete() }
+        val durationSec = 1900 // 31 min 40 sec (> 30 min)
+        try {
+            voiceEngine.mixCinematicAudioWav(
+                outFile = outWav,
+                durationSec = durationSec,
+                ambientKind = "mountain_wind",
+                musicMood = "Ambient Cinema",
+                voiceWavFile = null,
+                sampleRate = 16_000
+            )
+            assertTrue("Expected >30m WAV file to exist", outWav.exists())
+            val expectedBytes = 44L + durationSec.toLong() * 16_000L * 2L
+            assertEquals("WAV file byte length must match exact 31m40s PCM header + payload", expectedBytes, outWav.length())
+            RandomAccessFile(outWav, "r").use { raf ->
+                val header = ByteArray(12)
+                raf.readFully(header)
+                assertEquals("RIFF", String(header, 0, 4, Charsets.US_ASCII))
+                assertEquals("WAVE", String(header, 8, 4, Charsets.US_ASCII))
+            }
+        } finally {
+            outWav.delete()
+        }
+    }
+
+    @Test
+    fun `failed anti-cartoon project card shows connect colab gpu button that opens compute settings and create exposes 180m`() {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        val pid = runBlocking {
+            app.repository.updateWorkerSettings("", "")
+            val id = app.repository.createProjectWithStoryboard(
+                title = "Bollywood GPU CTA Test",
+                prompt = "Photorealistic Bollywood live-action scene with actors.",
+                mode = ProjectMode.TEXT_TO_VIDEO,
+                targetMinutes = 1,
+                sceneDurationSec = 12,
+                resolution = ResolutionPreset.SD_480,
+                aspectRatio = AspectRatioPreset.LANDSCAPE_16_9,
+                visualStyle = VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                voiceLanguage = VoiceLanguage.HINDI,
+                musicMood = "Ambient Cinema",
+                referenceImageUri = null,
+                preferredCamera = null
+            )
+            app.repository.runUnifiedPipeline(id, shouldPause = { false }, shouldCancel = { false })
+            id
+        }
+
+        composeRule.waitForIdle()
+        val ctaTag = "connect_gpu_card_btn_$pid"
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodesWithTag(ctaTag).fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("dashboard_list").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("dashboard_list").performScrollToNode(hasTestTag(ctaTag))
+        composeRule.onNodeWithTag(ctaTag).assertIsDisplayed()
+        composeRule.onNodeWithTag(ctaTag).performClick()
+        composeRule.waitForIdle()
+
+        composeRule.waitUntil(timeoutMillis = 5000L) {
+            composeRule.onAllNodesWithTag("engine_compute_list").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("engine_compute_list").performScrollToNode(hasTestTag("worker_url_input"))
+        composeRule.onNodeWithTag("worker_url_input").assertIsDisplayed()
+
+        // Also check Create Studio exposes >30m duration chips up to 180m
+        composeRule.onNodeWithTag("nav_create").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("create_studio_list").performScrollToNode(hasTestTag("duration_chip_60m"))
+        composeRule.onNodeWithTag("duration_chip_60m").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("duration_chip_180m").performScrollTo().assertIsDisplayed()
     }
 }

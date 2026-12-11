@@ -161,7 +161,7 @@ abstract class FaceLookDatabase : RoomDatabase() {
                         trainingSteps = 0,
                         quantization = "Deterministic Engine",
                         sizeMb = 0,
-                        status = "Active (Up to 30 Min)",
+                        status = "Active (Up to 180 Min / 3 Hr)",
                         notes = "Parses single long prompt into windows while anchoring characters, lighting, objects, and palette."
                     ),
                     ModelVersionEntity(

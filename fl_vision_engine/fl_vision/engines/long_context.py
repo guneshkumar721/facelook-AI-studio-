@@ -1,6 +1,6 @@
 """
 FL-LongContext: Unified Long-Prompt Narrative Parser & Sliding-Window Context Engine.
-Breaks ONE long prompt into temporally linked generation windows up to 30 minutes (1800s),
+Breaks ONE long prompt into temporally linked generation windows up to 180 minutes / 3 hours (10,800s),
 extracting characters, outfits, environment, actions, camera direction, lighting, style, and audio cues.
 """
 
@@ -51,7 +51,7 @@ class WindowContext:
 class FLLongContext:
     """
     Deterministic FaceLook Long-Context Engine.
-    Maintains a sliding narrative context across 1 to 30 minutes of continuous video
+    Maintains a sliding narrative context across 1 to 180 minutes (3 hours) of continuous video
     so a single user prompt expands cohesively without repeating identically across windows.
     """
 
@@ -176,8 +176,8 @@ class FLLongContext:
         max_windows_override: Optional[int] = None,
     ) -> List[WindowContext]:
         semantics = self.parse_prompt(prompt, visual_style=visual_style)
-        safe_total = max(2, min(1800, int(total_duration_sec)))
-        safe_win = max(2, min(20, int(window_sec)))
+        safe_total = max(2, min(10800, int(total_duration_sec)))
+        safe_win = max(2, min(30, int(window_sec)))
         count = max(1, math.ceil(safe_total / float(safe_win)))
         if max_windows_override is not None and max_windows_override > 0:
             count = min(count, max_windows_override)

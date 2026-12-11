@@ -318,7 +318,7 @@ object FlDirectorEngine {
 
         val transitions = listOf("dip_to_black", "crossfade", "cut", "cut")
         val scenes = (0 until effectiveCount).map { idx ->
-            val dur = sceneDurations.getOrElse(idx) { 12 }.coerceIn(4, 20)
+            val dur = sceneDurations.getOrElse(idx) { 12 }.coerceIn(4, 30)
             val beat = beats[idx]
             val loc = beat.overrideLocation ?: if (idx % 3 == 1 && !styleCyber) baseLocB else baseLocA
             val weather = when {
