@@ -386,6 +386,215 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertEqual(code_sb, 200)
         self.assertEqual(sb["scene_count"], 600)
 
+    def test_wan_low_ram_two_stage_separates_text_encoder_from_transformer(self) -> None:
+        import struct
+        import sys
+        import types
+        import zlib
+        from unittest.mock import patch
+        import fl_vision.engines.diffusers_cinema as dc
+
+        calls = []
+
+        def _make_valid_png(w: int, h: int, r: int, g: int, b: int) -> bytes:
+            raw_rows = b"".join(b"\x00" + bytes([r, g, b]) * w for _ in range(h))
+
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                return (
+                    struct.pack(">I", len(data))
+                    + tag
+                    + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                )
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _chunk(b"IHDR", ihdr)
+                + _chunk(b"IDAT", zlib.compress(raw_rows))
+                + _chunk(b"IEND", b"")
+            )
+
+        class FakeImageObj:
+            def __init__(self, w: int, h: int, rgb: tuple[int, int, int]):
+                self.w, self.h, self.rgb = w, h, rgb
+
+            def convert(self, mode: str):
+                return self
+
+            def resize(self, size):
+                return FakeImageObj(size[0], size[1], self.rgb)
+
+            def save(self, path: str) -> None:
+                with open(path, "wb") as fh:
+                    fh.write(_make_valid_png(self.w, self.h, *self.rgb))
+
+        fake_pil_image = types.ModuleType("PIL.Image")
+        fake_pil_image.new = lambda mode, size, color=(0, 0, 0): FakeImageObj(size[0], size[1], color)
+        fake_pil_image.open = lambda path: FakeImageObj(64, 48, (80, 90, 140))
+        fake_pil = types.ModuleType("PIL")
+        fake_pil.Image = fake_pil_image
+
+        class FakeTensor:
+            def __init__(self, name):
+                self.name = name
+            def detach(self):
+                return self
+            def cpu(self):
+                return self
+            def to(self, **kwargs):
+                return self
+
+        class FakeTorch(types.ModuleType):
+            float16 = "fp16"
+            bfloat16 = "bf16"
+            float32 = "fp32"
+
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return True
+                @staticmethod
+                def get_device_capability(idx):
+                    return (7, 5)
+                @staticmethod
+                def is_bf16_supported():
+                    return False
+                @staticmethod
+                def empty_cache():
+                    pass
+                @staticmethod
+                def ipc_collect():
+                    pass
+
+            class Generator:
+                def __init__(self, device="cuda"):
+                    self.device = device
+                def manual_seed(self, seed):
+                    return self
+
+            @staticmethod
+            def device(name):
+                return name
+
+        class FakeUMT5:
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                calls.append(("UMT5", dict(kwargs)))
+                return cls()
+
+        class FakeBnBConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeVAE:
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                calls.append(("VAE", dict(kwargs)))
+                return cls()
+            def enable_tiling(self):
+                pass
+            def enable_slicing(self):
+                pass
+
+        class FakeWanPipeline:
+            def __init__(self, mode, vae=None):
+                self.mode = mode
+                self.vae = vae
+                self._execution_device = "cuda"
+                self.scheduler = type("S", (), {"config": {}})()
+
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                calls.append(("WanPipeline", dict(kwargs)))
+                mode = "encode" if kwargs.get("transformer") is None else "video"
+                return cls(mode=mode, vae=kwargs.get("vae"))
+
+            def to(self, dev):
+                return self
+
+            def enable_model_cpu_offload(self):
+                pass
+
+            def encode_prompt(self, **kwargs):
+                return (FakeTensor("pos"), FakeTensor("neg"))
+
+            def __call__(self, **kwargs):
+                calls.append(("WanCall", set(kwargs.keys())))
+                frames = [FakeImageObj(64, 48, (40 + (i % 50), 90, 140)) for i in range(81)]
+                return type("Out", (), {"frames": [frames]})()
+
+        fake_torch = FakeTorch("torch")
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLWan = FakeVAE
+        fake_diffusers.WanPipeline = FakeWanPipeline
+        fake_diffusers.WanImageToVideoPipeline = FakeWanPipeline
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.UMT5EncoderModel = FakeUMT5
+        fake_transformers.BitsAndBytesConfig = FakeBnBConfig
+        fake_bnb = types.ModuleType("bitsandbytes")
+
+        fake_status = dc.PhotorealisticBackendStatus(
+            ready=True,
+            backend_name="GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)",
+            t2v_model="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+            i2v_model="",
+            portrait_model="",
+            gpu_available=True,
+            vram_mb=15360,
+            free_disk_gb=48.0,
+            torch_installed=True,
+            diffusers_installed=True,
+            transformers_installed=True,
+            pil_installed=True,
+            missing_requirements=[],
+        )
+
+        out_mp4 = os.path.join(self.tmp_dir, "low_ram_proof.mp4")
+        dc._PIPELINE_CACHE.clear()
+        with patch.dict(
+            sys.modules,
+            {
+                "PIL": fake_pil,
+                "PIL.Image": fake_pil_image,
+                "torch": fake_torch,
+                "diffusers": fake_diffusers,
+                "transformers": fake_transformers,
+                "bitsandbytes": fake_bnb,
+            },
+        ), patch.dict(os.environ, {"FL_LOW_RAM_MODE": "1"}, clear=False), patch.object(
+            dc, "probe_photorealistic_cinema_status", return_value=fake_status
+        ):
+            info = dc.generate_photorealistic_cinema_clip(
+                prompt="Photorealistic Bollywood hero walking in Mumbai.",
+                out_mp4_path=out_mp4,
+                width=832,
+                height=480,
+                fps=24,
+                duration_sec=5,
+                storage_dir=self.storage_dir,
+            )
+
+        self.assertTrue(os.path.exists(out_mp4))
+        self.assertEqual(info["native_width"], 832)
+        self.assertEqual(info["native_height"], 480)
+        umt5_calls = [c for c in calls if c[0] == "UMT5"]
+        self.assertEqual(len(umt5_calls), 1)
+        self.assertTrue(umt5_calls[0][1].get("low_cpu_mem_usage"))
+        pipe_calls = [c for c in calls if c[0] == "WanPipeline"]
+        self.assertEqual(len(pipe_calls), 2)
+        # Stage 1: encoder-only (transformer=None, vae=None)
+        self.assertIsNone(pipe_calls[0][1].get("transformer"))
+        self.assertIsNone(pipe_calls[0][1].get("vae"))
+        # Stage 2: video-only (text_encoder=None, tokenizer=None)
+        self.assertIsNone(pipe_calls[1][1].get("text_encoder"))
+        self.assertIsNone(pipe_calls[1][1].get("tokenizer"))
+        call_keys = [c[1] for c in calls if c[0] == "WanCall"][0]
+        self.assertIn("prompt_embeds", call_keys)
+        self.assertIn("negative_prompt_embeds", call_keys)
+        self.assertNotIn("prompt", call_keys)
+        dc._PIPELINE_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

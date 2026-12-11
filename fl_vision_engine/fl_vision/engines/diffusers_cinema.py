@@ -20,6 +20,7 @@ Fail-Closed Honesty Guarantee:
 """
 
 from dataclasses import dataclass, asdict
+import ctypes
 import gc
 import os
 import shutil
@@ -38,7 +39,7 @@ DEFAULT_RECOMMENDED_T2V = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 DEFAULT_RECOMMENDED_I2V = "Wan-AI/Wan2.1-I2V-14B-720P-Diffusers"
 DEFAULT_RECOMMENDED_PORTRAIT = "stabilityai/stable-diffusion-xl-base-1.0"
 
-_PIPELINE_CACHE: Dict[Tuple[str, bool], Any] = {}
+_PIPELINE_CACHE: Dict[Tuple[str, bool, bool], Any] = {}
 _PIPELINE_LOCK = threading.Lock()
 
 
@@ -335,6 +336,43 @@ def run_short_actor_visual_proof(
     }
 
 
+def _get_system_ram_gb() -> float:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return round(kb / (1024.0 * 1024.0), 2)
+    except OSError:
+        pass
+    return 0.0
+
+
+def _should_use_low_ram_mode() -> bool:
+    flag = os.environ.get("FL_LOW_RAM_MODE", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    ram_gb = _get_system_ram_gb()
+    return ram_gb <= 0.0 or ram_gb < 24.0
+
+
+def _release_memory(torch_mod: Any) -> None:
+    gc.collect()
+    try:
+        if torch_mod.cuda.is_available():
+            torch_mod.cuda.empty_cache()
+            if hasattr(torch_mod.cuda, "ipc_collect"):
+                torch_mod.cuda.ipc_collect()
+    except Exception:
+        pass
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _select_cuda_dtype(torch_mod: Any) -> Any:
     """Uses bfloat16 on Ampere/Ada/Hopper (compute capability >= 8.0) and float16 on T4/Volta."""
     try:
@@ -346,8 +384,112 @@ def _select_cuda_dtype(torch_mod: Any) -> Any:
     return torch_mod.float16
 
 
-def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffusers_mod: Any) -> Any:
-    key = (model_id, use_i2v)
+def _encode_wan_prompt_low_ram(
+    model_id: str,
+    use_i2v: bool,
+    cinematic_prompt: str,
+    negative_prompt: str,
+    dtype: Any,
+    torch_mod: Any,
+    diffusers_mod: Any,
+) -> Tuple[Any, Any]:
+    """
+    Encodes Wan prompt into lightweight CPU prompt_embeds & negative_prompt_embeds
+    without holding the video transformer/VAE in RAM at the same time.
+    Uses 4-bit UMT5 quantization when bitsandbytes is present, else direct CUDA shard placement.
+    """
+    # Clear any cached video transformer before loading the 11 GB UMT5 text encoder on 12.7 GB Colab hosts
+    with _PIPELINE_LOCK:
+        if _PIPELINE_CACHE:
+            _PIPELINE_CACHE.clear()
+    _release_memory(torch_mod)
+
+    text_encoder = None
+    pipe_enc = None
+    try:
+        try:
+            from transformers import BitsAndBytesConfig, UMT5EncoderModel  # type: ignore
+
+            use_4bit = False
+            try:
+                import bitsandbytes  # noqa: F401  # type: ignore
+                use_4bit = True
+            except ImportError:
+                use_4bit = False
+
+            if use_4bit:
+                try:
+                    bnb_cfg = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_compute_dtype=dtype,
+                    )
+                    text_encoder = UMT5EncoderModel.from_pretrained(
+                        model_id,
+                        subfolder="text_encoder",
+                        quantization_config=bnb_cfg,
+                        torch_dtype=dtype,
+                        low_cpu_mem_usage=True,
+                        device_map="auto",
+                    )
+                except Exception:
+                    text_encoder = None
+
+            if text_encoder is None:
+                text_encoder = UMT5EncoderModel.from_pretrained(
+                    model_id,
+                    subfolder="text_encoder",
+                    torch_dtype=dtype,
+                    low_cpu_mem_usage=True,
+                    device_map="auto",
+                )
+        except Exception:
+            text_encoder = None
+
+        pipe_cls = (
+            diffusers_mod.WanImageToVideoPipeline
+            if use_i2v
+            else diffusers_mod.WanPipeline
+        )
+        enc_kwargs: Dict[str, Any] = {
+            "transformer": None,
+            "vae": None,
+            "torch_dtype": dtype,
+            "low_cpu_mem_usage": True,
+        }
+        if use_i2v:
+            enc_kwargs["image_encoder"] = None
+        if text_encoder is not None:
+            enc_kwargs["text_encoder"] = text_encoder
+        pipe_enc = pipe_cls.from_pretrained(model_id, **enc_kwargs)
+        if text_encoder is None and hasattr(pipe_enc, "to"):
+            pipe_enc.to("cuda")
+
+        encoded = pipe_enc.encode_prompt(
+            prompt=cinematic_prompt,
+            negative_prompt=negative_prompt,
+            do_classifier_free_guidance=True,
+            device=torch_mod.device("cuda"),
+            dtype=dtype,
+        )
+        prompt_embeds = encoded[0].detach().cpu()
+        negative_prompt_embeds = encoded[1].detach().cpu()
+        return prompt_embeds, negative_prompt_embeds
+    finally:
+        if pipe_enc is not None:
+            del pipe_enc
+        if text_encoder is not None:
+            del text_encoder
+        _release_memory(torch_mod)
+
+
+def _get_or_load_pipeline(
+    model_id: str,
+    use_i2v: bool,
+    torch_mod: Any,
+    diffusers_mod: Any,
+    exclude_text_encoder: bool = False,
+) -> Any:
+    key = (model_id, use_i2v, exclude_text_encoder)
     with _PIPELINE_LOCK:
         cached = _PIPELINE_CACHE.get(key)
         if cached is not None:
@@ -356,9 +498,7 @@ def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffuser
         # Evict any previous pipeline so Colab 12.7 GB system RAM stays clean
         if _PIPELINE_CACHE:
             _PIPELINE_CACHE.clear()
-            gc.collect()
-            if torch_mod.cuda.is_available():
-                torch_mod.cuda.empty_cache()
+            _release_memory(torch_mod)
 
         lower_id = model_id.lower()
         dtype = _select_cuda_dtype(torch_mod)
@@ -369,7 +509,10 @@ def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffuser
             if hasattr(diffusers_mod, "AutoencoderKLWan"):
                 try:
                     vae = diffusers_mod.AutoencoderKLWan.from_pretrained(
-                        model_id, subfolder="vae", torch_dtype=torch_mod.float32
+                        model_id,
+                        subfolder="vae",
+                        torch_dtype=torch_mod.float32,
+                        low_cpu_mem_usage=True,
                     )
                 except Exception:
                     vae = None
@@ -378,9 +521,15 @@ def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffuser
                 if use_i2v
                 else diffusers_mod.WanPipeline
             )
-            kwargs: Dict[str, Any] = {"torch_dtype": dtype}
+            kwargs: Dict[str, Any] = {
+                "torch_dtype": dtype,
+                "low_cpu_mem_usage": True,
+            }
             if vae is not None:
                 kwargs["vae"] = vae
+            if exclude_text_encoder:
+                kwargs["text_encoder"] = None
+                kwargs["tokenizer"] = None
             pipe = pipe_cls.from_pretrained(model_id, **kwargs)
             if hasattr(diffusers_mod, "UniPCMultistepScheduler") and hasattr(pipe, "scheduler"):
                 try:
@@ -395,16 +544,18 @@ def _get_or_load_pipeline(model_id: str, use_i2v: bool, torch_mod: Any, diffuser
                 if use_i2v and hasattr(diffusers_mod, "LTXImageToVideoPipeline")
                 else diffusers_mod.LTXPipeline
             )
-            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype, low_cpu_mem_usage=True)
         else:
             pipe_cls = (
                 diffusers_mod.CogVideoXImageToVideoPipeline
                 if use_i2v
                 else diffusers_mod.CogVideoXPipeline
             )
-            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = pipe_cls.from_pretrained(model_id, torch_dtype=dtype, low_cpu_mem_usage=True)
 
-        if hasattr(pipe, "enable_model_cpu_offload"):
+        if _should_use_low_ram_mode() and hasattr(pipe, "enable_sequential_cpu_offload") and "wan" not in lower_id:
+            pipe.enable_sequential_cpu_offload()
+        elif hasattr(pipe, "enable_model_cpu_offload"):
             pipe.enable_model_cpu_offload()
         if hasattr(pipe, "vae"):
             if hasattr(pipe.vae, "enable_tiling"):
@@ -477,7 +628,28 @@ def generate_photorealistic_cinema_clip(
     out_w = max(256, (width // 2) * 2)
     out_h = max(256, (height // 2) * 2)
 
-    pipe = _get_or_load_pipeline(model_id, use_i2v, torch, diffusers)
+    low_ram_wan = ("wan" in lower_id) and _should_use_low_ram_mode()
+    dtype = _select_cuda_dtype(torch)
+    prompt_embeds = None
+    negative_prompt_embeds = None
+    if low_ram_wan:
+        prompt_embeds, negative_prompt_embeds = _encode_wan_prompt_low_ram(
+            model_id=model_id,
+            use_i2v=use_i2v,
+            cinematic_prompt=cinematic_prompt,
+            negative_prompt=negative_prompt,
+            dtype=dtype,
+            torch_mod=torch,
+            diffusers_mod=diffusers,
+        )
+
+    pipe = _get_or_load_pipeline(
+        model_id,
+        use_i2v,
+        torch,
+        diffusers,
+        exclude_text_encoder=low_ram_wan,
+    )
     steps = int(os.environ.get("FL_PHOTOREAL_STEPS", "28"))
 
     if "wan" in lower_id:
@@ -486,8 +658,6 @@ def generate_photorealistic_cinema_clip(
         raw_frames = max(81, min(129, int(round(duration_sec * native_fps)) + 1))
         num_frames = ((raw_frames - 1) // 4) * 4 + 1
         call_kwargs: Dict[str, Any] = {
-            "prompt": cinematic_prompt,
-            "negative_prompt": negative_prompt,
             "height": gen_h,
             "width": gen_w,
             "num_frames": num_frames,
@@ -495,6 +665,13 @@ def generate_photorealistic_cinema_clip(
             "guidance_scale": 5.0,
             "generator": generator,
         }
+        if low_ram_wan and prompt_embeds is not None and negative_prompt_embeds is not None:
+            exec_dev = getattr(pipe, "_execution_device", torch.device("cuda"))
+            call_kwargs["prompt_embeds"] = prompt_embeds.to(device=exec_dev, dtype=dtype)
+            call_kwargs["negative_prompt_embeds"] = negative_prompt_embeds.to(device=exec_dev, dtype=dtype)
+        else:
+            call_kwargs["prompt"] = cinematic_prompt
+            call_kwargs["negative_prompt"] = negative_prompt
         if use_i2v and ref_image_path:
             call_kwargs["image"] = Image.open(ref_image_path).convert("RGB").resize((gen_w, gen_h))
         out = pipe(**call_kwargs)
