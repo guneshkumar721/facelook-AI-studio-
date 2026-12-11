@@ -1,2 +1,2 @@
-8412e7eb44db4b95d3341e0c67221c1be90c3f3a0b6d0376c07ed30f1c208429  facelook-vision-debug.apk
+fdd872dda2de966a2c9b4fda66bf21eb0169a9cd2fe25467f50e8618013e1a9d  facelook-vision-debug.apk
 485c2b6f765d8aef76697ca4e6c829c2011db87f4f428d0b7b6d73d72fa5f4e9  FaceLook_Colab_GPU_Worker.ipynb
