@@ -8,6 +8,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -49,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.model.AmbientSoundPreset
@@ -74,6 +77,7 @@ import com.example.ui.theme.CyanPulse
 import com.example.ui.theme.EmeraldReady
 import kotlin.math.ceil
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CreateStudioScreen(
     initialMode: ProjectMode,
@@ -308,14 +312,14 @@ fun CreateStudioScreen(
                 border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text("Bollywood Live-Action Gate", style = MaterialTheme.typography.titleMedium)
                         StudioBadge(
-                            text = if (photorealisticReadiness.ready) "GPU READY" else "GPU & WEIGHTS MISSING",
+                            text = if (photorealisticReadiness.ready) "GPU READY" else "GPU NEEDED",
                             accentColor = accent
                         )
                     }
@@ -345,7 +349,12 @@ fun CreateStudioScreen(
                                 .heightIn(min = 48.dp)
                                 .testTag("open_gpu_setup_from_create_btn")
                         ) {
-                            Text("Open Colab GPU Worker Setup")
+                            Text(
+                                text = "Open Colab GPU Worker Setup",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

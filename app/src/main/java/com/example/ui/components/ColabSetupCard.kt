@@ -13,6 +13,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.ui.theme.CyanPulse
@@ -80,6 +84,7 @@ internal fun saveNotebookDirectToDownloads(context: Context): Result<String> = r
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ColabNotebookDownloadCard(
     modifier: Modifier = Modifier,
@@ -164,12 +169,12 @@ fun ColabNotebookDownloadCard(
         border = BorderStroke(1.dp, CyanPulse.copy(alpha = 0.55f))
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("1-Tap Google Colab GPU Setup", style = MaterialTheme.typography.titleMedium)
+                Text("1-Tap Colab GPU Setup", style = MaterialTheme.typography.titleMedium)
                 StudioBadge(text = "NO CODING", accentColor = EmeraldReady)
             }
             Text(
@@ -200,6 +205,7 @@ fun ColabNotebookDownloadCard(
             ) {
                 Button(
                     onClick = ::downloadOneTap,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -207,10 +213,11 @@ fun ColabNotebookDownloadCard(
                 ) {
                     Icon(Icons.Default.Download, contentDescription = "Download Colab notebook", modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Download .ipynb")
+                    Text("Save .ipynb", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = ::shareNotebook,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
@@ -218,7 +225,7 @@ fun ColabNotebookDownloadCard(
                 ) {
                     Icon(Icons.Default.Share, contentDescription = "Share Colab notebook", modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Share .ipynb")
+                    Text("Share .ipynb", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
             OutlinedButton(
@@ -230,7 +237,7 @@ fun ColabNotebookDownloadCard(
             ) {
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open Google Colab", modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Open Google Colab (colab.research.google.com)")
+                Text("Open Google Colab", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }
