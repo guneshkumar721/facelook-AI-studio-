@@ -184,6 +184,37 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertTrue(photo_audit["is_photorealistic"])
         self.assertGreaterEqual(photo_audit["texture_detail_score"], 0.024)
 
+        # Real 35mm shallow-DOF diffusion output (e.g. Wan2.1 1.3B detail ~0.020-0.023, low flat_fill <= 0.25)
+        bokeh_ppm = os.path.join(self.tmp_dir, "shallow_dof_cinema.ppm")
+        bokeh_buf = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                # Continuous soft lighting + subtle film texture (no solid cartoon bands)
+                r = int(95 + 55 * (x / w) + ((x * 7 + y * 5) % 14))
+                g = int(75 + 45 * (y / h) + ((x * 5 + y * 9) % 12))
+                b = int(65 + 40 * ((x + y) / (w + h)) + ((x * 3 + y * 7) % 10))
+                idx = (y * w + x) * 3
+                bokeh_buf[idx] = max(0, min(255, r))
+                bokeh_buf[idx + 1] = max(0, min(255, g))
+                bokeh_buf[idx + 2] = max(0, min(255, b))
+        _write_ppm(bokeh_ppm, w, h, bytes(bokeh_buf))
+        bokeh_audit = inspect_photorealistic_frame_texture(bokeh_ppm)
+        self.assertTrue(bokeh_audit["is_photorealistic"], f"Expected shallow-DOF cinema pass: {bokeh_audit}")
+        self.assertLessEqual(bokeh_audit["flat_fill_ratio"], 0.42)
+
+        # Smooth plastic/untextured CGI gradient must still be blocked
+        plastic_ppm = os.path.join(self.tmp_dir, "smooth_plastic.ppm")
+        plastic_buf = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                idx = (y * w + x) * 3
+                plastic_buf[idx] = int(80 + 40 * (x / w))
+                plastic_buf[idx + 1] = int(100 + 30 * (y / h))
+                plastic_buf[idx + 2] = 140
+        _write_ppm(plastic_ppm, w, h, bytes(plastic_buf))
+        plastic_audit = inspect_photorealistic_frame_texture(plastic_ppm)
+        self.assertFalse(plastic_audit["is_photorealistic"], f"Expected smooth plastic reject: {plastic_audit}")
+
     def test_colab_notebook_and_t4_model_autoconfig_and_proof_video_endpoint(self) -> None:
         from colab.colab_launch import ColabHardwareProfile, select_colab_model_profile
 

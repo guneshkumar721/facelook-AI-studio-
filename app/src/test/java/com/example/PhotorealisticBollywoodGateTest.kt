@@ -183,6 +183,25 @@ class PhotorealisticBollywoodGateTest {
         } finally {
             heroBitmap.recycle()
         }
+
+        val bokehFrame = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888)
+        try {
+            for (y in 0 until 90) {
+                for (x in 0 until 160) {
+                    val r = (95 + (55f * x / 160f) + ((x * 7 + y * 5) % 14)).toInt().coerceIn(0, 255)
+                    val g = (75 + (45f * y / 90f) + ((x * 5 + y * 9) % 12)).toInt().coerceIn(0, 255)
+                    val b = (65 + (40f * (x + y) / 250f) + ((x * 3 + y * 7) % 10)).toInt().coerceIn(0, 255)
+                    bokehFrame.setPixel(x, y, android.graphics.Color.rgb(r, g, b))
+                }
+            }
+            val bokehAudit = I2vMotionValidator.inspectPhotorealisticFrameProof(listOf(bokehFrame))
+            assertTrue(
+                "Shallow-DOF 35mm live-action gradients with natural grain should pass: $bokehAudit",
+                bokehAudit.passed
+            )
+        } finally {
+            bokehFrame.recycle()
+        }
     }
 
     @Test

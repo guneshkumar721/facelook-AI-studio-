@@ -598,9 +598,10 @@ object I2vMotionValidator {
 
         val meanHf = hfScores.average().toFloat()
         val meanFlat = flatRatios.average().toFloat()
-        // Photorealistic scenes have natural sensor grain/skin/fabric texture across most pixels;
-        // vector/cartoon canvas renders have large flat/smooth solid-fill regions (high meanFlat).
-        val passed = meanHf >= 0.024f && meanFlat <= 0.58f
+        // Photorealistic cinema (including shallow-DOF 35mm live-action) maintains continuous tonal gradients
+        // across most pixels (meanFlat <= 0.42 even when soft bokeh brings detail to ~0.018-0.023), whereas
+        // vector/cartoon canvas renders have large flat/smooth solid-fill regions or smooth plastic shading.
+        val passed = (meanHf >= 0.024f && meanFlat <= 0.58f) || (meanHf >= 0.018f && meanFlat <= 0.42f)
         val finding = if (passed) {
             "Verified natural photorealistic micro-texture (detail=${String.format("%.4f", meanHf)}, flatFill=${(meanFlat * 100).toInt()}%)."
         } else {

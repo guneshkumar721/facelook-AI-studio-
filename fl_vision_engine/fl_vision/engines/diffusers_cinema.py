@@ -221,7 +221,13 @@ def inspect_photorealistic_frame_texture(mp4_or_image_path: str) -> Dict[str, An
 
         mean_hf = round(sum(hf_scores) / max(1, len(hf_scores)), 4)
         mean_flat = round(sum(flat_ratios) / max(1, len(flat_ratios)), 4)
-        is_photoreal = bool(mean_hf >= 0.024 and mean_flat <= 0.58)
+        # Photorealistic cinema (including shallow-DOF 35mm live-action) has continuous tonal gradients across
+        # most pixels (flat_fill <= 0.42 even when soft bokeh brings detail to ~0.018-0.023), whereas flat/cartoon
+        # renders exhibit large solid regions (flat_fill > 0.58) or smooth plastic shading (< 0.018).
+        is_photoreal = bool(
+            (mean_hf >= 0.024 and mean_flat <= 0.58)
+            or (mean_hf >= 0.018 and mean_flat <= 0.42)
+        )
         reason = (
             f"Verified natural micro-texture (detail={mean_hf}, flat_fill={mean_flat:.2f})."
             if is_photoreal
