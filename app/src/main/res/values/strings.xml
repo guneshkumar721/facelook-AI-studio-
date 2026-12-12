@@ -16,4 +16,18 @@
     <string name="action_render_mp4">Render MP4</string>
     <string name="empty_projects_title">No FaceLook Projects Yet</string>
     <string name="empty_projects_hint">Start a Text-to-Video, Image-to-Video, or Feature-Length (up to 180-Minute) film using FL-Scene Intelligence.</string>
+    <string name="title_gpu_benchmark_diagnostics">Mobile GPU Benchmark &amp; Hardware Diagnostic</string>
+    <string name="badge_safe_diagnostic">THERMAL SAFE</string>
+    <string name="desc_gpu_benchmark_diagnostics">Runs a short, thermally-safe real diagnostic on your device GPU, OpenGL ES/Vulkan APIs, CPU, RAM bandwidth, battery/thermal sensors, NNAPI, and a tiny 64x64 AI ConvNet (CPU vs GPU).</string>
+    <string name="action_run_gpu_benchmark">Run Controlled GPU &amp; AI Benchmark</string>
+    <string name="action_benchmark_running">Running Controlled Benchmark...</string>
+    <string name="msg_benchmark_initializing">Initializing safe hardware &amp; thermal probes...</string>
+    <string name="action_copy_report">Copy Report</string>
+    <string name="action_share_report">Share Report</string>
+    <string name="cd_gpu_benchmark_icon">GPU Benchmark Icon</string>
+    <string name="cd_thermal_warning">Thermal Safety Alert</string>
+    <string name="cd_thermal_icon">Device Temperature</string>
+    <string name="cd_battery_icon">Battery Status</string>
+    <string name="cd_copy_report">Copy Hardware Report</string>
+    <string name="cd_share_report">Share Hardware Report</string>
 </resources>

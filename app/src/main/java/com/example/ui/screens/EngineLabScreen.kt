@@ -46,8 +46,10 @@ import com.example.data.local.TrainingJobEntity
 import com.example.data.model.HardwareCapabilities
 import com.example.data.preferences.StudioSettings
 import com.example.data.remote.WorkerHealthResponse
+import com.example.engine.diagnostic.HardwareBenchmarkReport
 import com.example.ui.components.ColabNotebookDownloadCard
 import com.example.ui.components.GradientSectionBanner
+import com.example.ui.components.HardwareBenchmarkCard
 import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
@@ -69,7 +71,12 @@ fun EngineLabScreen(
     onToggleDarkTheme: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     selectedTab: Int = 0,
-    onSelectTab: ((Int) -> Unit)? = null
+    onSelectTab: ((Int) -> Unit)? = null,
+    hardwareBenchmarkReport: HardwareBenchmarkReport? = null,
+    isBenchmarkRunning: Boolean = false,
+    benchmarkProgress: String? = null,
+    onRunMobileGpuBenchmark: () -> Unit = {},
+    onShowMessage: (String) -> Unit = {}
 ) {
     var activeTab by remember { mutableIntStateOf(selectedTab) }
     LaunchedEffect(selectedTab) {
@@ -258,6 +265,18 @@ fun EngineLabScreen(
                                 }
                             }
                         }
+                    }
+
+                    item {
+                        HardwareBenchmarkCard(
+                            report = hardwareBenchmarkReport,
+                            isBenchmarkRunning = isBenchmarkRunning,
+                            diagnosticProgress = benchmarkProgress,
+                            isBusy = isBusy,
+                            onRunBenchmark = onRunMobileGpuBenchmark,
+                            onShowMessage = onShowMessage,
+                            modifier = Modifier.widthIn(max = 720.dp)
+                        )
                     }
 
                     item {

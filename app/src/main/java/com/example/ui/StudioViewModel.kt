@@ -24,6 +24,9 @@ import com.example.data.model.VoiceLanguage
 import com.example.data.preferences.StudioSettings
 import com.example.data.remote.WorkerHealthResponse
 import com.example.data.remote.WorkerProofResponse
+import com.example.engine.diagnostic.HardwareBenchmarkReport
+import com.example.engine.diagnostic.MobileGpuBenchmarkRunner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -34,6 +37,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,6 +100,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
+    private val _hardwareBenchmarkReport = MutableStateFlow<HardwareBenchmarkReport?>(null)
+    val hardwareBenchmarkReport: StateFlow<HardwareBenchmarkReport?> = _hardwareBenchmarkReport.asStateFlow()
+
+    private val _benchmarkProgress = MutableStateFlow<String?>(null)
+    val benchmarkProgress: StateFlow<String?> = _benchmarkProgress.asStateFlow()
+
+    private val _isBenchmarkRunning = MutableStateFlow(false)
+    val isBenchmarkRunning: StateFlow<Boolean> = _isBenchmarkRunning.asStateFlow()
+
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private var activeSynthJob: Job? = null
@@ -139,6 +152,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshTelemetry() {
         _hardwareCaps.value = repo.probeHardware()
         _usedStorageBytes.value = repo.getUsedStorageBytes()
+    }
+
+    fun runMobileGpuBenchmark() {
+        if (_isBenchmarkRunning.value) return
+        viewModelScope.launch {
+            _isBenchmarkRunning.value = true
+            _benchmarkProgress.value = "Starting safe hardware diagnostic..."
+            try {
+                val report = withContext(Dispatchers.Default) {
+                    MobileGpuBenchmarkRunner.runControlledSuite(
+                        context = app,
+                        onStageProgress = { msg -> _benchmarkProgress.value = msg }
+                    )
+                }
+                _hardwareBenchmarkReport.value = report
+                _hardwareCaps.value = repo.probeHardware()
+                _statusBanner.value = if (report.abortedForThermalSafety) {
+                    report.abortReason ?: "Benchmark stopped for thermal safety."
+                } else {
+                    "Hardware Benchmark finished in ${report.totalDurationMs} ms (${report.initialSnapshot.gpu.renderer})."
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "runMobileGpuBenchmark failed", t)
+                _statusBanner.value = "Benchmark failed: ${t.message ?: t::class.java.simpleName}"
+            } finally {
+                _benchmarkProgress.value = null
+                _isBenchmarkRunning.value = false
+            }
+        }
     }
 
     fun createProjectAndStoryboard(

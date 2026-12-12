@@ -94,6 +94,9 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
     val photorealisticProof by viewModel.photorealisticProofResult.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val hardwareBenchmarkReport by viewModel.hardwareBenchmarkReport.collectAsStateWithLifecycle()
+    val benchmarkProgress by viewModel.benchmarkProgress.collectAsStateWithLifecycle()
+    val isBenchmarkRunning by viewModel.isBenchmarkRunning.collectAsStateWithLifecycle()
 
     var draftMode by rememberSaveable { mutableStateOf(ProjectMode.TEXT_TO_VIDEO) }
     var draftMinutes by rememberSaveable { mutableIntStateOf(1) }
@@ -328,7 +331,12 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onRefreshHardware = { viewModel.refreshTelemetry() },
                                 onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                 selectedTab = engineTabIndex,
-                                onSelectTab = { engineTabIndex = it }
+                                onSelectTab = { engineTabIndex = it },
+                                hardwareBenchmarkReport = hardwareBenchmarkReport,
+                                isBenchmarkRunning = isBenchmarkRunning,
+                                benchmarkProgress = benchmarkProgress,
+                                onRunMobileGpuBenchmark = { viewModel.runMobileGpuBenchmark() },
+                                onShowMessage = { viewModel.showMessage(it) }
                             )
                         }
                         composable(StudioDestination.LIBRARY.route) {
