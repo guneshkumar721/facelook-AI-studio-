@@ -100,9 +100,11 @@ object FlCinemaEngine {
         val hasTrainedDit = workerHealth?.trainedModels?.any {
             it.modelId == "fl-dit-1.0" && it.isTrained
         } == true
-        val workerGpu = workerHealth?.capabilities?.gpuAvailable == true
-        val workerVram = workerHealth?.capabilities?.vramMb ?: 0
-        val workerPhotorealReady = workerHealth?.photorealisticReady == true && workerGpu
+        val workerGpu = (workerHealth?.cudaAvailable ?: workerHealth?.capabilities?.gpuAvailable) == true
+        val workerVram = workerHealth?.vramMb ?: workerHealth?.capabilities?.vramMb ?: 0
+        val weightsReady = (workerHealth?.weightsDownloaded ?: workerHealth?.photorealisticReady) == true || hasTrainedDit
+        val inferenceReady = (workerHealth?.inferenceReady ?: workerHealth?.photorealisticReady) == true
+        val workerPhotorealReady = workerHealth?.photorealisticReady == true && workerGpu && weightsReady && inferenceReady
 
         val supports1080p = workerPhotorealReady &&
             workerVram >= ResolutionPreset.FHD_1080.minGpuVramMb
@@ -111,7 +113,7 @@ object FlCinemaEngine {
             workerHealth == null -> false
             !workerGpu -> false
             targetResolution.requiresTrainedDit && workerVram < targetResolution.minGpuVramMb -> false
-            else -> workerPhotorealReady || (hasTrainedDit && workerVram >= targetResolution.minGpuVramMb)
+            else -> workerPhotorealReady || (hasTrainedDit && workerGpu && workerVram >= targetResolution.minGpuVramMb)
         }
 
         val blockers = mutableListOf<String>()
@@ -122,12 +124,14 @@ object FlCinemaEngine {
             blockers.add("4. Cartoon Fallback Blocked: FlCharacterStageRenderer (2.5D procedural actors) is strictly disabled for Live-Action Bollywood mode.")
         } else {
             if (!workerGpu) {
-                blockers.add("GPU missing on worker (${workerHealth.capabilities.deviceName}): photorealistic diffusion requires CUDA VRAM >= ${maxOf(targetResolution.minGpuVramMb, 12288)} MB.")
+                blockers.add("CUDA GPU missing on worker (${workerHealth.capabilities.deviceName}): photorealistic diffusion requires CUDA VRAM >= ${maxOf(targetResolution.minGpuVramMb, 12288)} MB.")
             } else if (workerVram < targetResolution.minGpuVramMb) {
                 blockers.add("Insufficient GPU VRAM (${workerVram} MB < ${targetResolution.minGpuVramMb} MB required for ${targetResolution.label}).")
             }
-            if (!workerPhotorealReady && !hasTrainedDit) {
-                blockers.add("Trained photorealistic model weights missing on worker (active=${workerHealth.photorealisticBackend}). Set FL_PHOTOREAL_T2V_MODEL / FL_DIFFUSERS_I2V_MODEL on a GPU host.")
+            if (!weightsReady) {
+                blockers.add("Model weights are not downloaded on worker cache yet (active=${workerHealth.photorealisticBackend}). Run Colab Step 4 first.")
+            } else if (!inferenceReady && !hasTrainedDit) {
+                blockers.add("Photorealistic diffusion pipeline not loaded or inference not verified yet (active=${workerHealth.photorealisticBackend}).")
             }
             workerHealth.photorealisticMissing.forEach { missing ->
                 if (blockers.none { it.contains(missing, ignoreCase = true) }) {
@@ -136,9 +140,13 @@ object FlCinemaEngine {
             }
         }
 
+        val deviceLabel = workerHealth?.gpuDevice?.ifBlank { workerHealth.capabilities.deviceName }
+            ?: workerHealth?.capabilities?.deviceName
+            ?: "Unknown GPU"
         val backendName = when {
             workerPhotorealReady -> workerHealth?.photorealisticBackend ?: "GPU Diffusion"
             hasTrainedDit && workerGpu -> "FL-DiT 1.0 (CUDA ${workerVram} MB)"
+            workerHealth != null && workerGpu && !weightsReady -> "Worker CUDA ($deviceLabel) — Weights Not Downloaded"
             workerHealth != null -> "Worker CPU Prototype (${workerHealth.activeI2vEngine}) — Not Photorealistic"
             else -> "On-Device CPU Only (${hardwareCaps.cpuCores} cores) — No Photorealistic Diffusion"
         }
@@ -146,7 +154,7 @@ object FlCinemaEngine {
         val summary = if (ready) {
             "Photorealistic GPU Backend Ready ($backendName, ${workerVram} MB VRAM)."
         } else {
-            "BLOCKED — Cannot generate photorealistic Bollywood human actors without GPU + trained video diffusion weights. " +
+            "BLOCKED — Cannot generate photorealistic Bollywood human actors without live GPU + downloaded diffusion weights. " +
                 blockers.joinToString(" ")
         }
 
@@ -154,7 +162,7 @@ object FlCinemaEngine {
             ready = ready,
             activeBackend = backendName,
             modelArchitecture = if (workerPhotorealReady) "External GPU Video Diffusion + Face/Motion Conditioning" else "FL-DiT 1.0 + FL-3DVAE (Untrained Weights)",
-            weightsAvailable = workerPhotorealReady || hasTrainedDit,
+            weightsAvailable = weightsReady,
             gpuAvailable = workerGpu,
             vramMb = workerVram,
             supports1080pNative = supports1080p,

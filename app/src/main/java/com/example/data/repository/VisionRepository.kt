@@ -40,10 +40,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import retrofit2.HttpException
 import java.io.File
+import java.io.RandomAccessFile
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import javax.net.ssl.SSLException
 
 class VisionRepository(
     private val context: Context,
@@ -768,11 +774,15 @@ class VisionRepository(
         onJobUpdate: (com.example.data.remote.WorkerJobStatusResponse) -> Unit
     ): Result<ExportValidationResult> = withContext(Dispatchers.IO) {
         val current = settings.settingsFlow.first()
+        val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
+        if (baseUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Enter your Self-Hosted FL-Vision Worker URL first."))
+        }
         val bearer = "Bearer ${current.workerToken}"
-        val api = FlWorkerApi.create(current.workerBaseUrl)
+        val api = FlWorkerApi.create(baseUrl)
         val scenes = db.sceneDao().getScenes(project.id).sortedBy { it.sceneIndex }
 
-        runCatching {
+        val rawResult = runCatching {
             val health = api.getHealth(bearer)
             if (!health.learnedModelReady && !health.photorealisticReady && !health.neuralI2vReady) {
                 throw IllegalStateException("Worker has no trained neural checkpoint or photorealistic GPU diffusion model loaded.")
@@ -818,7 +828,7 @@ class VisionRepository(
                         val proofErr = "Short Human-Actor Visual Proof FAILED (${proof.backendUsed}): ${proof.message} " +
                             proof.blockers.joinToString(" | ")
                         db.projectDao().upsertProject(project.copy(status = ProjectStatus.FAILED.id, errorMessage = proofErr, updatedAt = System.currentTimeMillis()))
-                        logJob(project.id, "visual_proof", "Photorealistic Actor Proof (5-10s)", "failed", 0f, proofErr)
+                        logJob(project.id, "visual_proof", "Photorealistic Actor Proof (2-10s)", "failed", 0f, proofErr)
                         throw IllegalStateException(proofErr)
                     }
                     logJob(
@@ -965,13 +975,20 @@ class VisionRepository(
             logJob(
                 projectId = project.id,
                 jobType = "unified_pipeline",
-                computeTarget = "${current.workerBaseUrl} (${jobState.modelCheckpoint})",
+                computeTarget = "$baseUrl (${jobState.modelCheckpoint})",
                 status = if (valid) "completed" else "failed",
                 progress = 1f,
                 message = "Unified Film Ready: ${validation.message}"
             )
             validation
         }
+        rawResult.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err ->
+                val cleanMsg = classifyWorkerError(err)
+                Result.failure(IllegalStateException(cleanMsg, err))
+            }
+        )
     }
 
     suspend fun recoverInterruptedProjects() = withContext(Dispatchers.IO) {
@@ -1066,25 +1083,55 @@ class VisionRepository(
         db.projectDao().deleteProject(projectId)
     }
 
-    fun normalizeWorkerBaseUrl(rawUrl: String): String {
-        val trimmed = rawUrl.trim().trimEnd('/')
-        if (trimmed.isEmpty()) return ""
-        val withScheme = when {
-            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
-            trimmed.startsWith("http://", ignoreCase = true) -> {
-                val hostPart = trimmed.substring(7)
-                if (hostPart.contains(".ngrok", ignoreCase = true)) {
-                    "https://$hostPart"
-                } else {
-                    "http://$hostPart"
+    fun normalizeWorkerBaseUrl(rawUrl: String): String = FlWorkerApi.normalizeBaseUrl(rawUrl)
+
+    private fun scrubSensitiveTokens(text: String): String {
+        return text
+            .replace(Regex("Bearer\\s+[A-Za-z0-9._\\-+=]+", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
+            .replace(Regex("flk_[A-Za-z0-9_\\-]+"), "flk_[REDACTED]")
+    }
+
+    fun classifyWorkerError(err: Throwable): String {
+        if (err is HttpException) {
+            val code = err.code()
+            val rawBody = runCatching { err.response()?.errorBody()?.string().orEmpty() }.getOrDefault("")
+            val safeBody = scrubSensitiveTokens(rawBody.take(2000))
+            val lowerBody = safeBody.lowercase()
+            if (
+                lowerBody.contains("err_ngrok_3200") ||
+                (lowerBody.contains("ngrok") && (lowerBody.contains("is offline") || lowerBody.contains("failed to complete tunnel connection") || (lowerBody.contains("tunnel") && lowerBody.contains("not found"))))
+            ) {
+                return "Expired or offline Ngrok tunnel (ERR_NGROK_3200). Re-run Colab Step 6 and pair again or save the new HTTPS URL."
+            }
+            return when (code) {
+                404 -> {
+                    val isHtml = lowerBody.contains("<html") || lowerBody.contains("<!doctype")
+                    val detailHint = if (!isHtml && safeBody.isNotBlank()) " Detail: ${safeBody.take(180)}" else ""
+                    "Worker route not found (HTTP 404). Make sure Worker Base URL has no /api/v1/health suffix and Colab Step 6 server is running.$detailHint"
+                }
+                401 -> "Worker authentication failed (HTTP 401). Token mismatch — tap Pair with Step 6 Pairing Code or paste current FL_WORKER_TOKEN."
+                429 -> "Worker rate limit exceeded (HTTP 429). Wait a moment and retry."
+                else -> {
+                    val isHtml = lowerBody.contains("<html") || lowerBody.contains("<!doctype")
+                    val snippet = if (!isHtml && safeBody.isNotBlank()) safeBody.take(180) else err.message().orEmpty()
+                    "Worker HTTP $code: ${scrubSensitiveTokens(snippet)}".trim()
                 }
             }
-            trimmed.startsWith("localhost", ignoreCase = true) ||
-                trimmed.startsWith("127.0.0.1") ||
-                trimmed.startsWith("10.0.2.2") -> "http://$trimmed"
-            else -> "https://$trimmed"
         }
-        return withScheme.trimEnd('/')
+        return when (err) {
+            is SocketTimeoutException -> "Connection timed out waiting for worker response. Check if Colab Step 6 is busy or sleeping."
+            is UnknownHostException -> "Worker host unreachable (DNS failure). Verify Ngrok HTTPS URL or re-run Colab Step 6."
+            is ConnectException -> "Worker server unavailable (connection refused). Ensure Colab Step 6 server is running."
+            is SSLException -> "Worker HTTPS/TLS handshake failed. Verify your https:// Ngrok URL."
+            else -> scrubSensitiveTokens(err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName)
+        }
+    }
+
+    suspend fun saveAndTestWorkerConnection(url: String, token: String): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeWorkerBaseUrl(url)
+        val cleanToken = token.trim()
+        settings.updateWorkerConfig(normalizedUrl, cleanToken)
+        testWorkerHealth()
     }
 
     suspend fun testWorkerHealth(): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
@@ -1096,10 +1143,14 @@ class VisionRepository(
         if (current.workerToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Pair with Colab Pairing Code or enter your Bearer Token first."))
         }
-        runCatching {
+        val res = runCatching {
             val api = FlWorkerApi.create(baseUrl)
             api.getHealth("Bearer ${current.workerToken}")
         }
+        res.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+        )
     }
 
     suspend fun pairWorkerWithCode(rawUrl: String, pairingCode: String): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
@@ -1111,7 +1162,7 @@ class VisionRepository(
         if (cleanCode.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Enter the 5-minute Pairing Code shown in Colab Step 6."))
         }
-        runCatching {
+        val res = runCatching {
             val api = FlWorkerApi.create(baseUrl)
             val exchanged = api.exchangePairingCode(
                 com.example.data.remote.WorkerPairingExchangeRequest(pairingCode = cleanCode)
@@ -1123,6 +1174,10 @@ class VisionRepository(
             settings.updateWorkerConfig(resolvedUrl, exchanged.token)
             FlWorkerApi.create(resolvedUrl).getHealth("Bearer ${exchanged.token}")
         }
+        res.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+        )
     }
 
     suspend fun rotateWorkerToken(): Result<String> = withContext(Dispatchers.IO) {
@@ -1131,7 +1186,7 @@ class VisionRepository(
         if (baseUrl.isBlank() || current.workerToken.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Connect and pair with a worker before rotating its token."))
         }
-        runCatching {
+        val res = runCatching {
             val api = FlWorkerApi.create(baseUrl)
             val rotated = api.rotateWorkerToken("Bearer ${current.workerToken}")
             check(rotated.rotated && rotated.token.isNotBlank()) {
@@ -1140,10 +1195,14 @@ class VisionRepository(
             settings.updateWorkerConfig(baseUrl, rotated.token)
             rotated.tokenFingerprint
         }
+        res.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+        )
     }
 
     /**
-     * Step-5 Requirement: Short realistic human-actor visual proof BEFORE generating any full movie.
+     * Step-5 Requirement: Short 2-second realistic human-actor visual proof BEFORE generating any full movie.
      * Fails closed with exact hardware/model blockers when no GPU photorealistic diffusion model is available.
      */
     suspend fun runPhotorealisticActorProof(projectId: String? = null, promptOverride: String? = null): WorkerProofResponse =
@@ -1152,8 +1211,9 @@ class VisionRepository(
             val project = projectId?.let { db.projectDao().getProject(it) }
             val resPreset = ResolutionPreset.fromLabel(project?.resolutionLabel ?: ResolutionPreset.FHD_1080.label)
             val hardwareCaps = visionCore.probeHardware()
+            val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
 
-            if (current.workerBaseUrl.isBlank()) {
+            if (baseUrl.isBlank()) {
                 val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, null, resPreset)
                 return@withContext WorkerProofResponse(
                     verified = false,
@@ -1162,6 +1222,7 @@ class VisionRepository(
                     nativeResolution = "0x0",
                     frameCount = 0,
                     textureDetailScore = 0f,
+                    verificationResult = "BLOCKED",
                     blockers = readiness.blockers,
                     message = FlCinemaEngine.buildPhotorealisticBlockedError(
                         readiness,
@@ -1172,12 +1233,12 @@ class VisionRepository(
             }
 
             val bearer = "Bearer ${current.workerToken}"
-            val api = FlWorkerApi.create(current.workerBaseUrl)
+            val api = FlWorkerApi.create(baseUrl)
             val healthResult = runCatching { api.getHealth(bearer) }
             val health = healthResult.getOrNull()
             val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, health, resPreset)
             if (health == null || !readiness.ready) {
-                val extraErr = healthResult.exceptionOrNull()?.let { "Worker connection failed (${current.workerBaseUrl}): ${it.message ?: it::class.java.simpleName}" }
+                val extraErr = healthResult.exceptionOrNull()?.let { "Worker connection failed ($baseUrl): ${classifyWorkerError(it)}" }
                 val mergedBlockers = listOfNotNull(extraErr) + readiness.blockers
                 val msg = FlCinemaEngine.buildPhotorealisticBlockedError(
                     readiness.copy(blockers = mergedBlockers),
@@ -1191,6 +1252,7 @@ class VisionRepository(
                     nativeResolution = "0x0",
                     frameCount = 0,
                     textureDetailScore = 0f,
+                    verificationResult = "BLOCKED",
                     blockers = mergedBlockers,
                     message = msg
                 )
@@ -1199,18 +1261,47 @@ class VisionRepository(
             val arPreset = AspectRatioPreset.entries.firstOrNull { it.label == project?.aspectRatioLabel }
                 ?: AspectRatioPreset.LANDSCAPE_16_9
             val (reqW, reqH) = arPreset.dimensionsFor(resPreset.shortSidePx)
-            verifyAndDownloadActorProof(
-                api = api,
-                bearer = bearer,
-                projectId = project?.id ?: "proof_${UUID.randomUUID().toString().take(6)}",
-                prompt = (promptOverride ?: project?.prompt ?: "Photorealistic Bollywood actor speaking expressively in rain-lit Mumbai street.").take(1000),
-                visualStyle = project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
-                reqWidth = reqW,
-                reqHeight = reqH,
-                fps = project?.fps ?: 24,
-                refB64 = readReferenceImageBase64(project?.referenceImageUri)
-            )
+            val proofRes = runCatching {
+                verifyAndDownloadActorProof(
+                    api = api,
+                    bearer = bearer,
+                    projectId = project?.id ?: "proof_${UUID.randomUUID().toString().take(6)}",
+                    prompt = (promptOverride ?: project?.prompt ?: "Photorealistic Bollywood actor speaking expressively in rain-lit Mumbai street.").take(1000),
+                    visualStyle = project?.visualStyle ?: VisualStylePreset.BOLLYWOOD_LIVE_ACTION.label,
+                    reqWidth = reqW,
+                    reqHeight = reqH,
+                    fps = project?.fps ?: 24,
+                    refB64 = readReferenceImageBase64(project?.referenceImageUri)
+                )
+            }
+            proofRes.getOrElse { err ->
+                val detail = classifyWorkerError(err)
+                WorkerProofResponse(
+                    verified = false,
+                    isPhotorealistic = false,
+                    backendUsed = readiness.activeBackend,
+                    gpuDevice = health.gpuDevice.ifBlank { health.capabilities.deviceName },
+                    nativeResolution = "0x0",
+                    frameCount = 0,
+                    textureDetailScore = 0f,
+                    verificationResult = "FAILED",
+                    blockers = listOf(detail),
+                    message = detail
+                )
+            }
         }
+
+    private fun hasValidMp4ContainerAtoms(file: File): Boolean {
+        if (!file.exists() || file.length() < 24L) return false
+        return runCatching {
+            val scanLen = minOf(file.length(), 256 * 1024L).toInt()
+            val bytes = ByteArray(scanLen)
+            RandomAccessFile(file, "r").use { it.readFully(bytes) }
+            val head = String(bytes, 0, minOf(64, scanLen), Charsets.ISO_8859_1)
+            val full = String(bytes, Charsets.ISO_8859_1)
+            head.contains("ftyp") && (full.contains("moov") || full.contains("mdat"))
+        }.getOrDefault(false)
+    }
 
     private suspend fun verifyAndDownloadActorProof(
         api: FlWorkerApi,
@@ -1232,7 +1323,7 @@ class VisionRepository(
                 width = reqWidth,
                 height = reqHeight,
                 fps = fps,
-                durationSec = 5,
+                durationSec = 2,
                 referenceImageBase64 = refB64
             )
         )
@@ -1251,7 +1342,25 @@ class VisionRepository(
             }
         }
         if (dlRes.isFailure || !localProofFile.exists() || localProofFile.length() < 32L) {
-            return proof
+            val dlErr = dlRes.exceptionOrNull()?.let { classifyWorkerError(it) } ?: "Proof MP4 download failed or empty."
+            return proof.copy(
+                verified = false,
+                isPhotorealistic = false,
+                verificationResult = "DOWNLOAD_FAILED",
+                blockers = proof.blockers + dlErr,
+                message = dlErr
+            )
+        }
+        if (!hasValidMp4ContainerAtoms(localProofFile)) {
+            val badMsg = "Downloaded proof file is not a valid playable MP4 container."
+            return proof.copy(
+                verified = false,
+                isPhotorealistic = false,
+                proofMp4Path = localProofFile.absolutePath,
+                verificationResult = "INVALID_CONTAINER",
+                blockers = proof.blockers + badMsg,
+                message = badMsg
+            )
         }
         val localSamples = com.example.engine.I2vMotionValidator.extractFramesFromMp4(localProofFile, maxSamples = 6)
         return try {
@@ -1262,12 +1371,17 @@ class VisionRepository(
                         verified = false,
                         isPhotorealistic = false,
                         proofMp4Path = localProofFile.absolutePath,
+                        verificationResult = "REJECTED",
                         blockers = proof.blockers + texAudit.finding,
                         message = texAudit.finding
                     )
                 }
             }
-            proof.copy(proofMp4Path = localProofFile.absolutePath)
+            proof.copy(
+                proofMp4Path = localProofFile.absolutePath,
+                finalDurationSec = if (proof.finalDurationSec > 0f) proof.finalDurationSec else proof.durationSec,
+                verificationResult = proof.verificationResult.ifBlank { "PASSED" }
+            )
         } finally {
             localSamples.forEach { it.recycle() }
         }
@@ -1279,14 +1393,15 @@ class VisionRepository(
         onJobUpdate: (com.example.data.remote.WorkerJobStatusResponse) -> Unit = {}
     ): Result<ExportValidationResult> = withContext(Dispatchers.IO) {
         val current = settings.settingsFlow.first()
-        if (current.workerBaseUrl.isBlank()) {
+        val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
+        if (baseUrl.isBlank()) {
             return@withContext Result.failure(IllegalStateException("No Self-Hosted Worker URL configured."))
         }
         val project = db.projectDao().getProject(projectId)
             ?: return@withContext Result.failure(IllegalStateException("Project not found."))
         val scenes = db.sceneDao().getScenes(projectId).sortedBy { it.sceneIndex }
         val bearer = "Bearer ${current.workerToken}"
-        val api = FlWorkerApi.create(current.workerBaseUrl)
+        val api = FlWorkerApi.create(baseUrl)
 
         runCatching {
             val health = api.getHealth(bearer)
@@ -1417,13 +1532,16 @@ class VisionRepository(
             logJob(
                 projectId = projectId,
                 jobType = "worker_learned_ai",
-                computeTarget = "${current.workerBaseUrl} (${jobState.modelCheckpoint})",
+                computeTarget = "$baseUrl (${jobState.modelCheckpoint})",
                 status = if (valid) "completed" else "failed",
                 progress = 1f,
                 message = "Learned AI Export: ${validation.message}"
             )
             validation
-        }
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+        )
     }
 
     private suspend fun syncWorkerScenesToRoom(
@@ -1447,13 +1565,14 @@ class VisionRepository(
 
     suspend fun dispatchStoryboardToWorker(projectId: String): Result<String> = withContext(Dispatchers.IO) {
         val current = settings.settingsFlow.first()
-        if (current.workerBaseUrl.isBlank()) {
+        val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
+        if (baseUrl.isBlank()) {
             return@withContext Result.failure(IllegalStateException("No Self-Hosted Worker URL configured."))
         }
         val project = db.projectDao().getProject(projectId)
             ?: return@withContext Result.failure(IllegalStateException("Project not found."))
-        runCatching {
-            val api = FlWorkerApi.create(current.workerBaseUrl)
+        val res = runCatching {
+            val api = FlWorkerApi.create(baseUrl)
             val resp = api.createStoryboard(
                 bearerToken = "Bearer ${current.workerToken}",
                 request = WorkerStoryboardRequest(
@@ -1469,13 +1588,17 @@ class VisionRepository(
             logJob(
                 projectId = projectId,
                 jobType = "worker_dispatch",
-                computeTarget = current.workerBaseUrl,
+                computeTarget = baseUrl,
                 status = "completed",
                 progress = 1f,
                 message = "Synced ${resp.sceneCount} scenes to self-hosted FL-Vision worker"
             )
             "Synced ${resp.sceneCount} scenes to worker"
         }
+        res.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+        )
     }
 
     suspend fun registerDatasetTrainingPlan(datasetName: String, sampleCount: Int, epochs: Int) {

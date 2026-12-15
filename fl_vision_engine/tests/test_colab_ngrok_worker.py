@@ -415,6 +415,38 @@ class ColabNgrokWorkerTests(unittest.TestCase):
             os.chdir(orig_cwd)
             sys.path[:] = orig_sys_path
 
+    def test_bearer_token_never_stored_in_google_drive_and_route_diagnostics_work(self) -> None:
+        with self.assertRaises(ValueError):
+            colab_launch.load_or_rotate_worker_token(
+                storage_dir="/content/drive/MyDrive/fl_worker_storage",
+                force_rotate=True,
+            )
+
+        tok, _ = colab_launch.load_or_rotate_worker_token(
+            storage_dir=self.storage_dir,
+            force_rotate=True,
+        )
+        server, _, _ = colab_launch.start_background_worker(
+            host="127.0.0.1",
+            port=0,
+            storage_dir=self.storage_dir,
+            checkpoint_dir=self.ckpt_dir,
+            token=tok,
+        )
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            diag = colab_launch.diagnose_worker_routes(base_url, tok, timeout_sec=5)
+            self.assertTrue(diag["worker_connected"])
+            self.assertEqual(diag["routes"]["/api/v1/health"], 200)
+            self.assertEqual(diag["routes"]["/api/v1/health/"], 200)
+            self.assertIn("t2v_ready", diag)
+            self.assertIn("i2v_ready", diag)
+            self.assertNotIn(tok, json.dumps(diag))
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

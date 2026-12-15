@@ -240,17 +240,23 @@ fun TimelineWorkspaceScreen(
                         enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth().testTag("timeline_actor_proof_btn")
                     ) {
-                        Text("Verify Short Photorealistic Actor Proof")
+                        Text("Verify 2-Second Photorealistic Actor Proof")
                     }
                     if (photorealisticProof != null) {
                         Spacer(Modifier.height(4.dp))
+                        val finalDur = if (photorealisticProof.finalDurationSec > 0f) photorealisticProof.finalDurationSec else photorealisticProof.durationSec
                         Text(
-                            text = "Actor Proof: ${photorealisticProof.message}",
+                            text = "Actor Proof (${photorealisticProof.modelName.ifBlank { photorealisticProof.backendUsed }} • ${String.format("%.2f", finalDur)}s): ${photorealisticProof.message}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (photorealisticProof.verified) EmeraldReady else CoralError,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
+                            color = if (photorealisticProof.verified) EmeraldReady else CoralError
                         )
+                        if (photorealisticProof.proofMp4Path.isNotBlank()) {
+                            Text(
+                                text = "Proof MP4: ${photorealisticProof.proofMp4Path}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanPulse
+                            )
+                        }
                     }
                     Spacer(Modifier.height(6.dp))
                 }

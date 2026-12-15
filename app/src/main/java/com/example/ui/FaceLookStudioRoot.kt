@@ -94,6 +94,7 @@ fun FaceLookStudioRoot(
     val hardwareCaps by viewModel.hardwareCaps.collectAsStateWithLifecycle()
     val usedStorageBytes by viewModel.usedStorageBytes.collectAsStateWithLifecycle()
     val workerHealth by viewModel.workerHealth.collectAsStateWithLifecycle()
+    val workerConnectionError by viewModel.workerConnectionError.collectAsStateWithLifecycle()
     val workerJobState by viewModel.workerJobState.collectAsStateWithLifecycle()
     val lastValidation by viewModel.lastExportValidation.collectAsStateWithLifecycle()
     val photorealisticProof by viewModel.photorealisticProofResult.collectAsStateWithLifecycle()
@@ -347,10 +348,12 @@ fun FaceLookStudioRoot(
                                 hardwareCaps = hardwareCaps,
                                 settings = settings,
                                 workerHealth = workerHealth,
+                                workerConnectionError = workerConnectionError,
                                 isBusy = isBusy,
                                 onQueueTrainingJob = { ds, samples, ep -> viewModel.queueTrainingJob(ds, samples, ep) },
                                 onSaveWorkerSettings = { url, tok -> viewModel.saveWorkerSettings(url, tok) },
                                 onTestWorkerConnection = { viewModel.testWorkerConnection() },
+                                onSaveAndTestWorkerConnection = { url, tok -> viewModel.saveAndTestWorkerConnection(url, tok) },
                                 onPairWithCode = { url, code -> viewModel.pairWorkerWithCode(url, code) },
                                 onRotateWorkerToken = { viewModel.rotateWorkerToken() },
                                 onRefreshHardware = { viewModel.refreshTelemetry() },

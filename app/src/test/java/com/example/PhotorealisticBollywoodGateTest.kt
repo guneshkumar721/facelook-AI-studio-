@@ -300,7 +300,7 @@ class PhotorealisticBollywoodGateTest {
     }
 
     @Test
-    fun `colab diffusers gpu worker without fl_micronet checkpoint passes 5s proof and downloads proof mp4`() = runBlocking {
+    fun `colab diffusers gpu worker without fl_micronet checkpoint passes 2s proof and downloads proof mp4`() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
         val proofCalls = AtomicInteger(0)
         val proofDownloadCalls = AtomicInteger(0)
@@ -311,25 +311,24 @@ class PhotorealisticBollywoodGateTest {
             val reqBody = ex.requestBody.readBytes().decodeToString()
             when (path) {
                 "/api/v1/health" -> {
-                    val body = """{"status":"ok","engine":"FL-Vision Colab T4","learned_model_ready":false,"active_i2v_engine":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","neural_i2v_ready":true,"photorealistic_ready":true,"photorealistic_backend":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","photorealistic_missing":[],"capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
+                    val body = """{"status":"ok","engine":"FL-Vision Colab T4","learned_model_ready":false,"active_i2v_engine":"fl-micronet-1.0-cpu","neural_i2v_ready":false,"photorealistic_ready":true,"photorealistic_backend":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","photorealistic_missing":[],"cuda_available":true,"gpu_device":"Tesla T4","vram_mb":15360,"weights_downloaded":true,"model_loaded":true,"inference_ready":true,"t2v_ready":true,"i2v_ready":false,"t2v_model":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, body.size.toLong())
                     ex.responseBody.use { it.write(body) }
                 }
                 "/api/v1/proof" -> {
                     proofCalls.incrementAndGet()
-                    assertTrue("Expected 5-10s duration_sec in proof request: $reqBody", reqBody.contains("\"duration_sec\":5"))
-                    val body = """{"project_id":"colab_t4_proof","verified":true,"is_photorealistic":true,"backend_used":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","native_resolution":"832x480","frame_count":120,"duration_sec":5.06,"fps":24.0,"texture_detail_score":0.048,"flat_fill_ratio":0.22,"mean_frame_delta":0.021,"proof_mp4_path":"/content/fl_worker_storage/colab_t4_proof/actor_proof.mp4","proof_video_url":"/api/v1/proof/colab_t4_proof/video","blockers":[],"message":"Verified 5.06s photorealistic actor proof."}""".toByteArray()
+                    assertTrue("Expected 2s duration_sec in proof request: $reqBody", reqBody.contains("\"duration_sec\":2"))
+                    val body = """{"project_id":"colab_t4_proof","verified":true,"is_photorealistic":true,"backend_used":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","model_name":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","gpu_device":"Tesla T4","native_resolution":"832x480","frame_count":48,"duration_sec":2.0,"generation_duration_sec":42.5,"final_duration_sec":2.0,"fps":24.0,"texture_detail_score":0.048,"flat_fill_ratio":0.22,"mean_frame_delta":0.021,"proof_mp4_path":"/content/fl_worker_storage/colab_t4_proof/actor_proof.mp4","proof_video_url":"/api/v1/proof/colab_t4_proof/video","verification_result":"PASSED","blockers":[],"message":"Verified 2.00s photorealistic actor proof."}""".toByteArray()
                     ex.responseHeaders.add("Content-Type", "application/json")
                     ex.sendResponseHeaders(200, body.size.toLong())
                     ex.responseBody.use { it.write(body) }
                 }
                 "/api/v1/proof/colab_t4_proof/video" -> {
                     proofDownloadCalls.incrementAndGet()
-                    val mp4Bytes = ByteArray(64).apply {
-                        val header = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte())
-                        System.arraycopy(header, 0, this, 0, header.size)
-                    }
+                    val header = byteArrayOf(0x00, 0x00, 0x00, 0x18) + "ftypmp42".toByteArray() +
+                        byteArrayOf(0x00, 0x00, 0x00, 0x00) + "mp42isommoov".toByteArray()
+                    val mp4Bytes = header + ByteArray(64)
                     ex.responseHeaders.add("Content-Type", "video/mp4")
                     ex.sendResponseHeaders(200, mp4Bytes.size.toLong())
                     ex.responseBody.use { it.write(mp4Bytes) }
@@ -340,16 +339,33 @@ class PhotorealisticBollywoodGateTest {
         server.start()
 
         try {
-            app.repository.updateWorkerSettings("http://127.0.0.1:${server.address.port}", "colab-tok")
+            app.repository.updateWorkerSettings("http://127.0.0.1:${server.address.port}/api/v1/health", "colab-tok")
+            val health = app.repository.testWorkerHealth().getOrThrow()
+            assertEquals(true, health.t2vReady)
+            assertEquals(false, health.i2vReady)
+            assertEquals(false, health.neuralI2vReady)
+
+            // Verify FlCinemaEngine blocks when weights are not downloaded yet even on CUDA
+            val unreadyReadiness = FlCinemaEngine.evaluatePhotorealisticReadiness(
+                hardwareCaps = app.visionCore.probeHardware(),
+                workerHealth = health.copy(weightsDownloaded = false, photorealisticReady = false),
+                targetResolution = ResolutionPreset.HD_720
+            )
+            assertFalse(unreadyReadiness.ready)
+            assertTrue(unreadyReadiness.gpuAvailable)
+            assertFalse(unreadyReadiness.weightsAvailable)
+
             val proof = app.repository.runPhotorealisticActorProof(
                 promptOverride = "Photorealistic Bollywood hero and heroine talking at dusk in Mumbai."
             )
             assertTrue("Expected Colab T4 proof to verify cleanly: $proof", proof.verified)
             assertTrue("Expected natural micro-texture flag", proof.isPhotorealistic)
+            assertEquals("Tesla T4", proof.gpuDevice)
+            assertEquals("Wan-AI/Wan2.1-T2V-1.3B-Diffusers", proof.modelName)
             assertEquals(1, proofCalls.get())
             assertEquals(1, proofDownloadCalls.get())
             assertTrue("Expected proof MP4 downloaded locally", File(proof.proofMp4Path).exists())
-            assertTrue("Expected >= 5s proof duration", proof.durationSec >= 5.0f)
+            assertTrue("Expected >= 1.8s proof duration", proof.finalDurationSec >= 1.8f && proof.finalDurationSec <= 2.3f)
         } finally {
             app.repository.updateWorkerSettings("", "")
             server.stop(0)

@@ -88,6 +88,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _workerHealth = MutableStateFlow<WorkerHealthResponse?>(null)
     val workerHealth: StateFlow<WorkerHealthResponse?> = _workerHealth.asStateFlow()
 
+    private val _workerConnectionError = MutableStateFlow<String?>(null)
+    val workerConnectionError: StateFlow<String?> = _workerConnectionError.asStateFlow()
+
     private val _workerJobState = MutableStateFlow<com.example.data.remote.WorkerJobStatusResponse?>(null)
     val workerJobState: StateFlow<com.example.data.remote.WorkerJobStatusResponse?> = _workerJobState.asStateFlow()
 
@@ -125,9 +128,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             repo.recoverInterruptedProjects()
             val saved = repo.studioSettings.firstOrNull()
             if (saved != null && saved.workerBaseUrl.isNotBlank() && saved.workerToken.isNotBlank()) {
-                repo.testWorkerHealth().onSuccess { health ->
-                    _workerHealth.value = health
-                }
+                repo.testWorkerHealth()
+                    .onSuccess { health ->
+                        _workerHealth.value = health
+                        _workerConnectionError.value = null
+                    }
+                    .onFailure { err ->
+                        _workerHealth.value = null
+                        _workerConnectionError.value = err.message ?: "Saved worker unreachable"
+                    }
             }
         }
     }
@@ -141,20 +150,41 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _statusBanner.value = null
     }
 
+    private fun isTransportOrAuthError(message: String?): Boolean {
+        if (message.isNullOrBlank()) return false
+        val lower = message.lowercase()
+        return lower.contains("connection failed") ||
+            lower.contains("http 404") ||
+            lower.contains("http 401") ||
+            lower.contains("http 429") ||
+            lower.contains("ngrok") ||
+            lower.contains("unreachable") ||
+            lower.contains("timed out") ||
+            lower.contains("handshake")
+    }
+
     fun runShortActorVisualProof(projectId: String? = null, promptOverride: String? = null) {
         viewModelScope.launch {
             _isBusy.value = true
             try {
                 val proof = repo.runPhotorealisticActorProof(projectId, promptOverride)
                 _photorealisticProofResult.value = proof
-                _statusBanner.value = if (proof.verified && proof.isPhotorealistic) {
-                    "Photorealistic Actor Proof PASSED (${proof.nativeResolution})"
+                if (proof.verified && proof.isPhotorealistic) {
+                    val dur = if (proof.finalDurationSec > 0f) proof.finalDurationSec else proof.durationSec
+                    _statusBanner.value = "Photorealistic Actor Proof PASSED (${String.format("%.2f", dur)}s • ${proof.nativeResolution})"
                 } else {
-                    proof.message
+                    if (isTransportOrAuthError(proof.message) || proof.blockers.any { isTransportOrAuthError(it) }) {
+                        _workerHealth.value = null
+                        _workerConnectionError.value = proof.blockers.firstOrNull { isTransportOrAuthError(it) } ?: proof.message
+                    }
+                    _statusBanner.value = proof.message
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "runShortActorVisualProof failed", t)
-                _statusBanner.value = "Actor proof failed: ${t.message ?: t::class.java.simpleName}"
+                val cleanErr = repo.classifyWorkerError(t)
+                _workerHealth.value = null
+                _workerConnectionError.value = cleanErr
+                _statusBanner.value = "Actor proof failed: $cleanErr"
             } finally {
                 _isBusy.value = false
             }
@@ -395,8 +425,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     refreshTelemetry()
                 }.onFailure { err ->
                     Log.e(TAG, "startUnifiedFilm failed for $projectId", err)
-                    _statusBanner.value = err.message?.takeIf { it.isNotBlank() }
+                    val msg = err.message?.takeIf { it.isNotBlank() }
                         ?: "Generation stopped [${err::class.java.simpleName}]"
+                    if (isTransportOrAuthError(msg)) {
+                        _workerHealth.value = null
+                        _workerConnectionError.value = msg
+                    }
+                    _statusBanner.value = msg
                     refreshTelemetry()
                 }
             } finally {
@@ -533,7 +568,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun saveWorkerSettings(url: String, token: String) {
         viewModelScope.launch {
             repo.updateWorkerSettings(url, token)
-            _statusBanner.value = "Worker settings saved."
+            _workerHealth.value = null
+            _workerConnectionError.value = null
+            _statusBanner.value = "Worker settings saved (URL normalized). Tap Test Health to verify live status."
+        }
+    }
+
+    fun saveAndTestWorkerConnection(url: String, token: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = repo.saveAndTestWorkerConnection(url, token)
+            res.onSuccess { health ->
+                _workerHealth.value = health
+                _workerConnectionError.value = null
+                val readyTag = if (health.photorealisticReady || health.inferenceReady == true) "GPU AI Ready" else "Needs CUDA/Weights"
+                _statusBanner.value = "Connected: ${health.gpuDevice.ifBlank { health.capabilities.deviceName }} ($readyTag)"
+            }.onFailure { err ->
+                _workerHealth.value = null
+                val msg = err.message ?: "Worker unreachable"
+                _workerConnectionError.value = msg
+                _statusBanner.value = "Worker unreachable: $msg"
+            }
+            _isBusy.value = false
         }
     }
 
@@ -543,11 +599,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val res = repo.testWorkerHealth()
             res.onSuccess { health ->
                 _workerHealth.value = health
+                _workerConnectionError.value = null
                 val modelTag = if (health.learnedModelReady || health.photorealisticReady) "GPU AI Ready" else "Untrained Worker"
                 _statusBanner.value = "Connected: ${health.engine} ($modelTag)"
             }.onFailure { err ->
                 _workerHealth.value = null
-                _statusBanner.value = "Worker unreachable: ${err.message}"
+                val msg = err.message ?: "Worker unreachable"
+                _workerConnectionError.value = msg
+                _statusBanner.value = "Worker unreachable: $msg"
             }
             _isBusy.value = false
         }
@@ -559,11 +618,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             repo.pairWorkerWithCode(rawUrl, pairingCode)
                 .onSuccess { health ->
                     _workerHealth.value = health
-                    _statusBanner.value = "Paired & Connected: ${health.capabilities.deviceName} (${health.tokenFingerprint})"
+                    _workerConnectionError.value = null
+                    _statusBanner.value = "Paired & Connected: ${health.gpuDevice.ifBlank { health.capabilities.deviceName }} (${health.tokenFingerprint})"
                 }
                 .onFailure { err ->
                     _workerHealth.value = null
-                    _statusBanner.value = "Pairing failed: ${err.message}"
+                    val msg = err.message ?: "Pairing failed"
+                    _workerConnectionError.value = msg
+                    _statusBanner.value = "Pairing failed: $msg"
                 }
             _isBusy.value = false
         }
@@ -574,7 +636,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _isBusy.value = true
             repo.rotateWorkerToken()
                 .onSuccess { fingerprint ->
-                    repo.testWorkerHealth().onSuccess { health -> _workerHealth.value = health }
+                    repo.testWorkerHealth()
+                        .onSuccess { health ->
+                            _workerHealth.value = health
+                            _workerConnectionError.value = null
+                        }
+                        .onFailure { err ->
+                            _workerHealth.value = null
+                            _workerConnectionError.value = err.message
+                        }
                     _statusBanner.value = "Worker token rotated ($fingerprint). Old tokens invalidated."
                 }
                 .onFailure { err ->
@@ -597,6 +667,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _statusBanner.value = "Learned AI MP4 Ready: ${validation.message}"
                 refreshTelemetry()
             }.onFailure { err ->
+                if (isTransportOrAuthError(err.message)) {
+                    _workerHealth.value = null
+                    _workerConnectionError.value = err.message
+                }
                 _statusBanner.value = "Worker AI error: ${err.message}"
             }
             _isBusy.value = false
@@ -608,7 +682,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _isBusy.value = true
             repo.dispatchStoryboardToWorker(projectId)
                 .onSuccess { msg -> _statusBanner.value = msg }
-                .onFailure { err -> _statusBanner.value = "Worker dispatch failed: ${err.message}" }
+                .onFailure { err ->
+                    if (isTransportOrAuthError(err.message)) {
+                        _workerHealth.value = null
+                        _workerConnectionError.value = err.message
+                    }
+                    _statusBanner.value = "Worker dispatch failed: ${err.message}"
+                }
             _isBusy.value = false
         }
     }

@@ -272,11 +272,12 @@ fun CreateStudioScreen(
                                 )
                             }
                         }
+                        val isI2vNeuralReady = (workerHealth?.i2vReady ?: workerHealth?.neuralI2vReady) == true
                         Text(
-                            text = if (workerHealth?.neuralI2vReady == true) {
-                                "GPU Neural I2V (${workerHealth.activeI2vEngine}): Preserves your reference image while generating real temporal diffusion motion frames."
-                            } else {
-                                "On-Device Procedural I2V (Non-Neural): Animates sky clouds, trees/foliage, water ripples, sunlight & cloth motion around the locked landmark — not simple zoom/pan. Connect a GPU Worker in Engine Lab for Neural Diffusion I2V."
+                            text = when {
+                                isI2vNeuralReady -> "GPU Neural I2V (${workerHealth?.i2vModel?.ifBlank { workerHealth.activeI2vEngine } ?: workerHealth?.activeI2vEngine}): Preserves your reference image while generating real temporal diffusion motion frames."
+                                workerHealth?.t2vReady == true -> "Connected worker runs T2V only (${workerHealth.t2vModel.ifBlank { workerHealth.photorealisticBackend }}). Neural I2V model is not loaded — I2V stays on-device procedural (${workerHealth.activeI2vEngine} fallback)."
+                                else -> "On-Device Procedural I2V (Non-Neural): Animates sky clouds, trees/foliage, water ripples, sunlight & cloth motion around the locked landmark — not simple zoom/pan. Connect a GPU Worker with an I2V model for Neural Diffusion I2V."
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -382,17 +383,40 @@ fun CreateStudioScreen(
                         enabled = !isBusy,
                         modifier = Modifier.fillMaxWidth().testTag("run_actor_proof_btn")
                     ) {
-                        Text("Run Short Human-Actor Proof Check First")
+                        Text("Run 2-Second Human-Actor Proof Check")
                     }
                     if (photorealisticProof != null) {
                         val proofColor = if (photorealisticProof.verified && photorealisticProof.isPhotorealistic) EmeraldReady else CoralError
-                        Text(
-                            text = "Proof Result (${photorealisticProof.backendUsed} • ${photorealisticProof.nativeResolution}): ${photorealisticProof.message}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = proofColor,
-                            maxLines = 4,
-                            modifier = Modifier.testTag("actor_proof_result_card")
-                        )
+                        val finalDur = if (photorealisticProof.finalDurationSec > 0f) photorealisticProof.finalDurationSec else photorealisticProof.durationSec
+                        val gpuLabel = photorealisticProof.gpuDevice.ifBlank { "CPU / No CUDA" }
+                        val modelLabel = photorealisticProof.modelName.ifBlank { photorealisticProof.backendUsed }
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("actor_proof_result_card")
+                        ) {
+                            Text(
+                                text = "Proof Result (${photorealisticProof.verificationResult.ifBlank { if (photorealisticProof.verified) "PASSED" else "FAILED" }}): $modelLabel • ${photorealisticProof.nativeResolution}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = proofColor
+                            )
+                            Text(
+                                text = "GPU: $gpuLabel • Gen Time: ${String.format("%.1f", photorealisticProof.generationDurationSec)}s • Final Clip: ${String.format("%.2f", finalDur)}s (${photorealisticProof.frameCount} frames @ ${photorealisticProof.fps.toInt()} fps)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (photorealisticProof.proofMp4Path.isNotBlank()) {
+                                Text(
+                                    text = "MP4 Output: ${photorealisticProof.proofMp4Path}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanPulse
+                                )
+                            }
+                            Text(
+                                text = photorealisticProof.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = proofColor
+                            )
+                        }
                     }
                 }
             }

@@ -27,10 +27,12 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from fl_vision.core.hardware import probe_compute_capabilities
 from fl_vision.engines.cinema_engine import inspect_video_quality
+from fl_vision.engines.render import validate_mp4_container
 from fl_vision.model.fl_micro_net import read_ppm_rgb
 
 
@@ -41,6 +43,42 @@ DEFAULT_RECOMMENDED_PORTRAIT = "stabilityai/stable-diffusion-xl-base-1.0"
 
 _PIPELINE_CACHE: Dict[Tuple[str, bool, bool], Any] = {}
 _PIPELINE_LOCK = threading.Lock()
+
+
+def is_hf_model_cached(model_id: str) -> bool:
+    """Checks whether HuggingFace model weights exist on disk (local dir or HF cache)."""
+    cleaned = (model_id or "").strip()
+    if not cleaned:
+        return False
+    if os.path.isdir(cleaned):
+        for root, _, files in os.walk(cleaned):
+            if any(f.endswith((".safetensors", ".bin")) or f == "model_index.json" for f in files):
+                return True
+        return False
+    hub_cache = os.environ.get("HF_HUB_CACHE", "").strip()
+    if not hub_cache:
+        hf_home = os.environ.get("HF_HOME", "").strip()
+        hub_cache = os.path.join(hf_home, "hub") if hf_home else os.path.expanduser("~/.cache/huggingface/hub")
+    model_dir = os.path.join(hub_cache, f"models--{cleaned.replace('/', '--')}")
+    snapshots_dir = os.path.join(model_dir, "snapshots")
+    if not os.path.isdir(snapshots_dir):
+        return False
+    for entry in os.listdir(snapshots_dir):
+        snap_path = os.path.join(snapshots_dir, entry)
+        if os.path.isdir(snap_path):
+            for root, _, files in os.walk(snap_path):
+                if any(f.endswith((".safetensors", ".bin", ".safetensors.index.json")) or f == "model_index.json" for f in files):
+                    return True
+    return False
+
+
+def is_pipeline_loaded(model_id: str) -> bool:
+    """Checks whether the diffusion pipeline is currently warm in _PIPELINE_CACHE."""
+    cleaned = (model_id or "").strip()
+    if not cleaned:
+        return False
+    with _PIPELINE_LOCK:
+        return any(key[0] == cleaned for key in _PIPELINE_CACHE)
 
 
 @dataclass
@@ -58,6 +96,14 @@ class PhotorealisticBackendStatus:
     transformers_installed: bool
     pil_installed: bool
     missing_requirements: List[str]
+    cuda_available: bool = False
+    weights_downloaded: bool = False
+    model_loaded: bool = False
+    inference_ready: bool = False
+    t2v_ready: bool = False
+    i2v_ready: bool = False
+    gpu_device: str = ""
+    diagnostic_note: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -131,10 +177,31 @@ def probe_photorealistic_cinema_status(storage_dir: str = ".") -> Photorealistic
         and caps.vram_mb >= 8192
         and (t2v_model or i2v_model)
     )
+    primary_model = t2v_model or i2v_model
+    cuda_available = bool(caps.backend == "cuda" and caps.gpu_available)
+    gpu_device = caps.device_name if caps.gpu_available else f"CPU-only ({caps.device_name})"
+    weights_downloaded = bool(
+        (t2v_model and (is_hf_model_cached(t2v_model) or is_pipeline_loaded(t2v_model)))
+        or (i2v_model and (is_hf_model_cached(i2v_model) or is_pipeline_loaded(i2v_model)))
+    )
+    model_loaded = bool(
+        (t2v_model and is_pipeline_loaded(t2v_model))
+        or (i2v_model and is_pipeline_loaded(i2v_model))
+    )
+    t2v_ready = bool(ready and t2v_model)
+    i2v_ready = bool(ready and i2v_model)
     backend_name = (
-        f"GPU Video Diffusion ({t2v_model or i2v_model})"
+        f"GPU Video Diffusion ({primary_model})"
         if ready
         else "unavailable (CPU-only / missing trained diffusion weights)"
+    )
+    diagnostic_note = (
+        f"CUDA={'ON' if cuda_available else 'OFF'} ({gpu_device}, {caps.vram_mb} MB VRAM) | "
+        f"Weights Cached={'YES' if weights_downloaded else 'DOWNLOAD_ON_FIRST_RUN'} | "
+        f"Model Loaded={'YES' if model_loaded else 'LAZY_LOAD_ON_JOB'} | "
+        f"T2V={'READY' if t2v_ready else 'UNAVAILABLE'} | I2V={'READY' if i2v_ready else 'UNAVAILABLE'}"
+        if ready
+        else "; ".join(missing)
     )
 
     return PhotorealisticBackendStatus(
@@ -151,6 +218,14 @@ def probe_photorealistic_cinema_status(storage_dir: str = ".") -> Photorealistic
         transformers_installed=transformers_ok,
         pil_installed=pil_ok,
         missing_requirements=missing,
+        cuda_available=cuda_available,
+        weights_downloaded=weights_downloaded,
+        model_loaded=model_loaded,
+        inference_ready=ready,
+        t2v_ready=t2v_ready,
+        i2v_ready=i2v_ready,
+        gpu_device=gpu_device,
+        diagnostic_note=diagnostic_note,
     )
 
 
@@ -248,17 +323,18 @@ def run_short_actor_visual_proof(
     width: int = 854,
     height: int = 480,
     fps: int = 24,
-    duration_sec: int = 5,
+    duration_sec: int = 2,
     ref_image_path: Optional[str] = None,
     storage_dir: str = ".",
 ) -> Dict[str, Any]:
     """
-    Renders a genuine 5-10 second photorealistic human-actor visual proof clip
-    via verified open-weights GPU video diffusion, checks natural micro-texture stats,
-    temporal motion delta, duplicate frame ratio, and stream duration BEFORE full movie rendering.
+    Renders a genuine 2-10 second photorealistic human-actor visual proof clip
+    via verified open-weights GPU video diffusion, FFmpeg-trims (video + audio) to the
+    exact target proof length, checks natural micro-texture stats, temporal motion delta,
+    duplicate frame ratio, container validity, and stream duration BEFORE full movie rendering.
     Never substitutes cartoon or CPU fallback renders.
     """
-    clamped_duration = max(5, min(10, int(duration_sec)))
+    clamped_duration = max(2, min(10, int(duration_sec)))
     abs_storage = os.path.abspath(storage_dir or ".")
     os.makedirs(abs_storage, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
@@ -268,14 +344,19 @@ def run_short_actor_visual_proof(
             "verified": False,
             "is_photorealistic": False,
             "backend_used": status.backend_name,
+            "model_name": status.t2v_model or status.i2v_model or "unavailable",
+            "gpu_device": status.gpu_device or "CPU-only",
             "native_resolution": "0x0",
             "frame_count": 0,
             "duration_sec": 0.0,
+            "final_duration_sec": 0.0,
+            "generation_duration_sec": 0.0,
             "fps": 0.0,
             "texture_detail_score": 0.0,
             "flat_fill_ratio": 1.0,
             "mean_frame_delta": 0.0,
             "proof_mp4_path": "",
+            "verification_result": "FAILED",
             "blockers": status.missing_requirements,
             "message": "Short visual proof blocked before inference: " + " | ".join(status.missing_requirements),
         }
@@ -290,6 +371,7 @@ def run_short_actor_visual_proof(
         ref_image_path=ref_image_path,
         storage_dir=storage_dir,
     )
+    container_ok = validate_mp4_container(out_mp4_path)
     tex_audit = inspect_photorealistic_frame_texture(out_mp4_path)
     qc = inspect_video_quality(
         out_mp4_path,
@@ -304,22 +386,29 @@ def run_short_actor_visual_proof(
     )
 
     blockers: List[str] = []
+    if not container_ok:
+        blockers.append("Proof MP4 container failed ISO-BMFF playability validation.")
     if not tex_audit["is_photorealistic"]:
         blockers.append(tex_audit["reason"])
-    if qc.duration_sec < 4.5:
-        blockers.append(f"Proof clip too short ({qc.duration_sec:.2f}s < 5.0s minimum live-action proof).")
+    min_acceptable_dur = max(1.6, float(clamped_duration) - 0.45)
+    if qc.duration_sec < min_acceptable_dur:
+        blockers.append(
+            f"Proof clip too short ({qc.duration_sec:.2f}s < {min_acceptable_dur:.2f}s minimum live-action proof)."
+        )
     if qc.duplicate_frame_ratio > 0.25:
         blockers.append(f"Static/duplicate frames too high ({qc.duplicate_frame_ratio * 100:.1f}% > 25%).")
     if qc.mean_frame_delta < 0.003:
         blockers.append(f"Insufficient human/scene motion in proof clip (mean_frame_delta={qc.mean_frame_delta}).")
 
-    verified = len(blockers) == 0 and qc.passed
+    verified = len(blockers) == 0 and qc.passed and container_ok
     if not verified and not blockers:
         blockers.extend(qc.findings)
 
+    verdict = "PASSED" if verified else "FAILED"
+    gen_dur = float(clip_info.get("generation_duration_sec", 0.0))
     summary_msg = (
-        f"Verified {qc.duration_sec:.2f}s photorealistic actor proof ({clip_info['model_id']}, "
-        f"native={clip_info['native_width']}x{clip_info['native_height']}, "
+        f"Verified {qc.duration_sec:.2f}s photorealistic actor proof via {clip_info['model_id']} "
+        f"on {status.gpu_device or 'CUDA GPU'} (gen={gen_dur:.1f}s, native={clip_info['native_width']}x{clip_info['native_height']}, "
         f"texture={tex_audit['texture_detail_score']}, motion={qc.mean_frame_delta})."
         if verified
         else " | ".join(blockers)
@@ -328,15 +417,20 @@ def run_short_actor_visual_proof(
     return {
         "verified": verified,
         "is_photorealistic": bool(tex_audit["is_photorealistic"]),
-        "backend_used": clip_info["model_id"],
+        "backend_used": status.backend_name,
+        "model_name": clip_info["model_id"],
+        "gpu_device": status.gpu_device or "CUDA GPU",
         "native_resolution": f"{clip_info['native_width']}x{clip_info['native_height']}",
         "frame_count": qc.frame_count or clip_info["frame_count"],
         "duration_sec": qc.duration_sec,
+        "final_duration_sec": qc.duration_sec,
+        "generation_duration_sec": gen_dur,
         "fps": qc.fps,
         "texture_detail_score": tex_audit["texture_detail_score"],
         "flat_fill_ratio": tex_audit["flat_fill_ratio"],
         "mean_frame_delta": qc.mean_frame_delta,
         "proof_mp4_path": os.path.abspath(out_mp4_path),
+        "verification_result": verdict,
         "blockers": blockers,
         "message": summary_msg,
     }
@@ -597,6 +691,9 @@ def generate_photorealistic_cinema_clip(
             + " | ".join(status.missing_requirements)
         )
 
+    clamped_duration = max(2, min(10, int(duration_sec)))
+    gen_started = time.monotonic()
+
     import torch  # type: ignore
     import diffusers  # type: ignore
     from PIL import Image  # type: ignore
@@ -660,8 +757,8 @@ def generate_photorealistic_cinema_clip(
 
     if "wan" in lower_id:
         native_fps = 16
-        # Wan requires (num_frames - 1) % 4 == 0. For 5s @ 16fps -> 81 frames (5.06s); up to 129 frames (8s).
-        raw_frames = max(81, min(129, int(round(duration_sec * native_fps)) + 1))
+        # Wan requires (num_frames - 1) % 4 == 0: 33 frames @ 16fps = 2.0625s (shortest valid 2s proof), up to 129 frames (8.06s).
+        raw_frames = max(33, min(129, int(round(clamped_duration * native_fps)) + 1))
         num_frames = ((raw_frames - 1) // 4) * 4 + 1
         call_kwargs: Dict[str, Any] = {
             "height": gen_h,
@@ -684,7 +781,7 @@ def generate_photorealistic_cinema_clip(
         frames = out.frames[0]
     elif "ltx" in lower_id:
         native_fps = 24
-        raw_frames = max(121, min(241, duration_sec * native_fps + 1))
+        raw_frames = max(49, min(241, clamped_duration * native_fps + 1))
         num_frames = ((raw_frames - 1) // 8) * 8 + 1
         call_kwargs = {
             "prompt": cinematic_prompt,
@@ -702,8 +799,8 @@ def generate_photorealistic_cinema_clip(
         frames = out.frames[0]
     else:
         native_fps = 8 if "2b" in lower_id else 16
-        # CogVideoX-2b / 5b: 49 frames @ 8fps = 6.125s (clean 5-10s proof!)
-        num_frames = 49 if "2b" in lower_id or native_fps == 8 else max(49, min(81, duration_sec * native_fps + 1))
+        # CogVideoX-2b / 5b: shortest valid real sequence >=49 frames; FFmpeg trims cleanly to requested proof length.
+        num_frames = 49 if "2b" in lower_id or native_fps == 8 else max(49, min(81, clamped_duration * native_fps + 1))
         call_kwargs = {
             "prompt": cinematic_prompt,
             "num_frames": num_frames,
@@ -732,8 +829,8 @@ def generate_photorealistic_cinema_clip(
                 pil_frm = Image.fromarray(arr).convert("RGB")
             pil_frm.save(os.path.join(tmp, f"frame_{idx + 1:05d}.png"))
 
-        # Preserve full 5-10s temporal duration & avoid duplicate frames:
-        # if target fps > native_fps, use motion-blended minterpolate instead of frame duplication!
+        # Preserve smooth real diffusion motion without duplicate frames, then trim video (+ audio if present)
+        # to the exact requested duration (e.g. 2.00s proof clip).
         target_fps = max(native_fps, int(fps))
         vf_parts: List[str] = []
         if target_fps > native_fps:
@@ -747,17 +844,20 @@ def generate_photorealistic_cinema_clip(
         cmd.extend(["-vf", vf_chain, "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"])
         if audio_wav_path and os.path.exists(audio_wav_path):
             cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
-        cmd.extend(["-movflags", "+faststart", out_mp4_path])
+        cmd.extend(["-t", f"{float(clamped_duration):.3f}", "-movflags", "+faststart", out_mp4_path])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Photorealistic MP4 encode failed: {proc.stderr[-300:]}")
 
+    gen_elapsed = round(max(0.0, time.monotonic() - gen_started), 2)
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     return {
         "model_id": model_id,
+        "gpu_device": status.gpu_device,
+        "generation_duration_sec": gen_elapsed,
         "native_width": gen_w,
         "native_height": gen_h,
         "width": out_w,

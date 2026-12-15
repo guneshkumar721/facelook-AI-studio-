@@ -630,6 +630,211 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertNotIn("prompt", call_keys)
         dc._PIPELINE_CACHE.clear()
 
+    def test_trailing_slash_routes_and_t2v_vs_i2v_separation_and_2s_trimmed_proof(self) -> None:
+        import struct
+        import sys
+        import types
+        import zlib
+        from unittest.mock import patch
+        import fl_vision.engines.diffusers_cinema as dc
+        from fl_vision.engines.cinema_engine import inspect_video_quality
+
+        # 1. Trailing slash on /api/v1/health/ must succeed directly without 404 or redirect stripping auth
+        code_slash, health_slash = self._request("GET", "/api/v1/health/")
+        self.assertEqual(code_slash, 200)
+        self.assertEqual(health_slash["status"], "ok")
+        self.assertFalse(health_slash["cuda_available"])
+        self.assertFalse(health_slash["t2v_ready"])
+        self.assertFalse(health_slash["i2v_ready"])
+
+        # 2. HuggingFace hub cache detection accurately identifies downloaded model weights
+        fake_hf_cache = os.path.join(self.tmp_dir, "hf_hub")
+        snap_dir = os.path.join(fake_hf_cache, "models--Wan-AI--Wan2.1-T2V-1.3B-Diffusers", "snapshots", "rev1")
+        os.makedirs(snap_dir, exist_ok=True)
+        with open(os.path.join(snap_dir, "model_index.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        with patch.dict(os.environ, {"HF_HUB_CACHE": fake_hf_cache}, clear=False):
+            self.assertTrue(dc.is_hf_model_cached("Wan-AI/Wan2.1-T2V-1.3B-Diffusers"))
+            self.assertFalse(dc.is_hf_model_cached("Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"))
+
+        # 3. T2V-only CUDA configuration never falsely marks neural_i2v_ready / i2v_ready as True
+        t2v_only_status = dc.PhotorealisticBackendStatus(
+            ready=True,
+            backend_name="GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)",
+            t2v_model="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+            i2v_model="",
+            portrait_model="",
+            gpu_available=True,
+            vram_mb=15360,
+            free_disk_gb=48.0,
+            torch_installed=True,
+            diffusers_installed=True,
+            transformers_installed=True,
+            pil_installed=True,
+            missing_requirements=[],
+            cuda_available=True,
+            weights_downloaded=True,
+            model_loaded=True,
+            inference_ready=True,
+            t2v_ready=True,
+            i2v_ready=False,
+            gpu_device="Tesla T4",
+            diagnostic_note="Text-to-Video model only; Image-to-Video uses CPU procedural fallback.",
+        )
+        with patch("fl_vision.worker.server.probe_photorealistic_cinema_status", return_value=t2v_only_status):
+            payload = self.state.health_payload()
+        self.assertTrue(payload["photorealistic_ready"])
+        self.assertTrue(payload["t2v_ready"])
+        self.assertFalse(payload["i2v_ready"])
+        self.assertFalse(payload["neural_i2v_ready"])
+        self.assertEqual(payload["active_i2v_engine"], "fl-micronet-1.0-cpu")
+        self.assertEqual(payload["gpu_device"], "Tesla T4")
+
+        # 4. Simulated 2-second Wan2.1 proof passes shortest valid latent frames (33) and trims MP4 to exact ~2.0s
+        wan_calls = []
+
+        def _make_textured_png(w: int, h: int, seed_offset: int) -> bytes:
+            raw_rows = bytearray()
+            for y in range(h):
+                raw_rows.append(0)
+                for x in range(w):
+                    r = (95 + ((x * 7 + y * 5 + seed_offset) % 60)) % 256
+                    g = (75 + ((x * 5 + y * 9 + seed_offset) % 50)) % 256
+                    b = (65 + ((x * 3 + y * 7 + seed_offset) % 45)) % 256
+                    raw_rows.extend((r, g, b))
+
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                return (
+                    struct.pack(">I", len(data))
+                    + tag
+                    + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                )
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            return (
+                b"\x89PNG\r\n\x1a\n"
+                + _chunk(b"IHDR", ihdr)
+                + _chunk(b"IDAT", zlib.compress(bytes(raw_rows)))
+                + _chunk(b"IEND", b"")
+            )
+
+        class TexturedImage:
+            def __init__(self, w: int, h: int, seed_offset: int):
+                self.w, self.h, self.seed_offset = w, h, seed_offset
+
+            def convert(self, mode: str):
+                return self
+
+            def resize(self, size):
+                return TexturedImage(size[0], size[1], self.seed_offset)
+
+            def save(self, path: str) -> None:
+                with open(path, "wb") as fh:
+                    fh.write(_make_textured_png(self.w, self.h, self.seed_offset))
+
+        fake_pil_image = types.ModuleType("PIL.Image")
+        fake_pil_image.new = lambda mode, size, color=(0, 0, 0): TexturedImage(size[0], size[1], 1)
+        fake_pil_image.open = lambda path: TexturedImage(160, 90, 5)
+        fake_pil = types.ModuleType("PIL")
+        fake_pil.Image = fake_pil_image
+
+        class FakeTorch(types.ModuleType):
+            float16 = "fp16"
+            bfloat16 = "bf16"
+            float32 = "fp32"
+
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return True
+                @staticmethod
+                def get_device_capability(idx):
+                    return (7, 5)
+                @staticmethod
+                def is_bf16_supported():
+                    return False
+                @staticmethod
+                def empty_cache():
+                    pass
+                @staticmethod
+                def ipc_collect():
+                    pass
+
+            class Generator:
+                def __init__(self, device="cuda"):
+                    self.device = device
+                def manual_seed(self, seed):
+                    return self
+
+            @staticmethod
+            def device(name):
+                return name
+
+        class FakeWanPipe2s:
+            def __init__(self):
+                self._execution_device = "cuda"
+                self.scheduler = type("S", (), {"config": {}})()
+                self.vae = type("V", (), {"enable_tiling": lambda self: None, "enable_slicing": lambda self: None})()
+
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                return cls()
+
+            def to(self, dev):
+                return self
+
+            def enable_model_cpu_offload(self):
+                pass
+
+            def __call__(self, **kwargs):
+                wan_calls.append(dict(kwargs))
+                num_frames = int(kwargs.get("num_frames", 33))
+                frames = [TexturedImage(160, 90, i * 11) for i in range(num_frames)]
+                return type("Out", (), {"frames": [frames]})()
+
+        fake_torch = FakeTorch("torch")
+        fake_diffusers = types.ModuleType("diffusers")
+        fake_diffusers.AutoencoderKLWan = type("V", (), {"from_pretrained": classmethod(lambda cls, m, **kw: cls())})
+        fake_diffusers.WanPipeline = FakeWanPipe2s
+        fake_diffusers.WanImageToVideoPipeline = FakeWanPipe2s
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.UMT5EncoderModel = type("U", (), {"from_pretrained": classmethod(lambda cls, m, **kw: cls())})
+        fake_transformers.BitsAndBytesConfig = type("B", (), {"__init__": lambda self, **kw: None})
+
+        out_2s = os.path.join(self.tmp_dir, "actor_proof_2s.mp4")
+        dc._PIPELINE_CACHE.clear()
+        with patch.dict(
+            sys.modules,
+            {
+                "PIL": fake_pil,
+                "PIL.Image": fake_pil_image,
+                "torch": fake_torch,
+                "diffusers": fake_diffusers,
+                "transformers": fake_transformers,
+            },
+        ), patch.dict(os.environ, {"FL_LOW_RAM_MODE": "0"}, clear=False), patch.object(
+            dc, "probe_photorealistic_cinema_status", return_value=t2v_only_status
+        ):
+            proof_2s = dc.run_short_actor_visual_proof(
+                prompt="Photorealistic Bollywood hero speaking in sunlit courtyard.",
+                out_mp4_path=out_2s,
+                duration_sec=2,
+                storage_dir=self.storage_dir,
+            )
+
+        self.assertTrue(proof_2s["verified"], proof_2s)
+        self.assertTrue(proof_2s["is_photorealistic"], proof_2s)
+        self.assertEqual(wan_calls[0]["num_frames"], 33)
+        self.assertTrue(os.path.exists(out_2s))
+        self.assertAlmostEqual(float(proof_2s["final_duration_sec"]), 2.0, delta=0.25)
+        self.assertEqual(proof_2s["model_name"], "Wan-AI/Wan2.1-T2V-1.3B-Diffusers")
+        self.assertEqual(proof_2s["gpu_device"], "Tesla T4")
+        qc_2s = inspect_video_quality(out_2s, native_width=832, native_height=480)
+        self.assertGreaterEqual(qc_2s.duration_sec, 1.75)
+        self.assertLessEqual(qc_2s.duration_sec, 2.25)
+        dc._PIPELINE_CACHE.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,8 @@ import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Streaming
+import java.net.URI
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @JsonClass(generateAdapter = true)
@@ -99,7 +101,18 @@ data class WorkerHealthResponse(
     @Json(name = "photorealistic_backend") val photorealisticBackend: String = "unavailable",
     @Json(name = "photorealistic_missing") val photorealisticMissing: List<String> = emptyList(),
     @Json(name = "max_duration_minutes") val maxDurationMinutes: Int = 180,
-    @Json(name = "token_fingerprint") val tokenFingerprint: String = ""
+    @Json(name = "token_fingerprint") val tokenFingerprint: String = "",
+    @Json(name = "cuda_available") val cudaAvailable: Boolean? = null,
+    @Json(name = "gpu_device") val gpuDevice: String = "",
+    @Json(name = "vram_mb") val vramMb: Int? = null,
+    @Json(name = "weights_downloaded") val weightsDownloaded: Boolean? = null,
+    @Json(name = "model_loaded") val modelLoaded: Boolean? = null,
+    @Json(name = "inference_ready") val inferenceReady: Boolean? = null,
+    @Json(name = "t2v_ready") val t2vReady: Boolean? = null,
+    @Json(name = "i2v_ready") val i2vReady: Boolean? = null,
+    @Json(name = "t2v_model") val t2vModel: String = "",
+    @Json(name = "i2v_model") val i2vModel: String = "",
+    @Json(name = "diagnostic_note") val diagnosticNote: String = ""
 )
 
 @JsonClass(generateAdapter = true)
@@ -199,7 +212,7 @@ data class WorkerProofRequest(
     val width: Int = 854,
     val height: Int = 480,
     val fps: Int = 24,
-    @Json(name = "duration_sec") val durationSec: Int = 5,
+    @Json(name = "duration_sec") val durationSec: Int = 2,
     @Json(name = "reference_image_base64") val referenceImageBase64: String? = null
 )
 
@@ -209,15 +222,20 @@ data class WorkerProofResponse(
     val verified: Boolean = false,
     @Json(name = "is_photorealistic") val isPhotorealistic: Boolean = false,
     @Json(name = "backend_used") val backendUsed: String = "unavailable",
+    @Json(name = "model_name") val modelName: String = "",
+    @Json(name = "gpu_device") val gpuDevice: String = "",
     @Json(name = "native_resolution") val nativeResolution: String = "0x0",
     @Json(name = "frame_count") val frameCount: Int = 0,
     @Json(name = "duration_sec") val durationSec: Float = 0f,
+    @Json(name = "generation_duration_sec") val generationDurationSec: Float = 0f,
+    @Json(name = "final_duration_sec") val finalDurationSec: Float = 0f,
     val fps: Float = 0f,
     @Json(name = "texture_detail_score") val textureDetailScore: Float = 0f,
     @Json(name = "flat_fill_ratio") val flatFillRatio: Float = 1f,
     @Json(name = "mean_frame_delta") val meanFrameDelta: Float = 0f,
     @Json(name = "proof_mp4_path") val proofMp4Path: String = "",
     @Json(name = "proof_video_url") val proofVideoUrl: String = "",
+    @Json(name = "verification_result") val verificationResult: String = "",
     val blockers: List<String> = emptyList(),
     val message: String = ""
 )
@@ -339,8 +357,61 @@ interface FlWorkerApi {
     ): WorkerTokenRotateResponse
 
     companion object {
+        /**
+         * Normalizes any worker base URL to its clean scheme://host[:port] origin:
+         * - Strips accidental API paths (/api/v1/health, /api/v1, /health, etc.), queries, fragments, trailing slashes
+         * - Preserves explicit ports (e.g. :8787)
+         * - Upgrades .ngrok URLs from http:// to https:// automatically
+         */
+        fun normalizeBaseUrl(rawUrl: String): String {
+            val cleaned = rawUrl.trim().trim('"', '\'', '`', ' ')
+            if (cleaned.isEmpty()) return ""
+
+            val withScheme = when {
+                cleaned.startsWith("https://", ignoreCase = true) -> "https://" + cleaned.substring(8)
+                cleaned.startsWith("http://", ignoreCase = true) -> "http://" + cleaned.substring(7)
+                cleaned.startsWith("localhost", ignoreCase = true) ||
+                    cleaned.startsWith("127.0.0.1") ||
+                    cleaned.startsWith("10.0.2.2") -> "http://$cleaned"
+                else -> "https://$cleaned"
+            }
+
+            val parsedUri = runCatching { URI(withScheme) }.getOrNull()
+            val rawHost = parsedUri?.host?.takeIf { it.isNotBlank() }
+                ?: withScheme
+                    .substringAfter("://")
+                    .substringBefore('/')
+                    .substringBefore('?')
+                    .substringBefore('#')
+                    .substringBeforeLast(':')
+                    .takeIf { it.isNotBlank() }
+                ?: return ""
+
+            val rawAuthority = parsedUri?.rawAuthority?.takeIf { it.isNotBlank() }
+                ?: withScheme
+                    .substringAfter("://")
+                    .substringBefore('/')
+                    .substringBefore('?')
+                    .substringBefore('#')
+
+            val port = parsedUri?.port ?: -1
+            val finalScheme = when {
+                rawHost.contains(".ngrok", ignoreCase = true) -> "https"
+                parsedUri?.scheme?.lowercase(Locale.US) in setOf("http", "https") -> parsedUri!!.scheme.lowercase(Locale.US)
+                else -> "https"
+            }
+            val authority = when {
+                port > 0 -> "$rawHost:$port"
+                rawAuthority.contains(":") -> rawAuthority
+                else -> rawHost
+            }.trimEnd('/')
+            return "$finalScheme://$authority"
+        }
+
         fun create(baseUrl: String): FlWorkerApi {
-            val normalized = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
+            val cleanOrigin = normalizeBaseUrl(baseUrl)
+            require(cleanOrigin.isNotBlank()) { "Worker Base URL is blank or invalid." }
+            val normalized = "$cleanOrigin/"
             val moshi = Moshi.Builder()
                 .add(KotlinJsonAdapterFactory())
                 .build()
@@ -351,9 +422,9 @@ interface FlWorkerApi {
                         .build()
                     chain.proceed(req)
                 }
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(600, TimeUnit.SECONDS)
-                .writeTimeout(120, TimeUnit.SECONDS)
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(1800, TimeUnit.SECONDS)
+                .writeTimeout(180, TimeUnit.SECONDS)
                 .build()
             return Retrofit.Builder()
                 .baseUrl(normalized)

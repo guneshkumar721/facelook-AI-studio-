@@ -4,7 +4,7 @@ Ownership: Original FaceLook Architecture (Apache-2.0).
 
 Auto-detects Colab GPU VRAM & System RAM, configures a compatible open-weights
 photorealistic video diffusion model (Wan2.1-T2V-1.3B for free 15GB T4, or
-Wan2.1-T2V-14B / CogVideoX-5b for L4/A100 22GB+), enforces the 5-10s human-actor
+Wan2.1-T2V-14B / CogVideoX-5b for L4/A100 22GB+), enforces the 2s+ human-actor
 visual proof gate before serving full-film jobs, and launches the HTTP worker
 behind a stable Ngrok HTTPS tunnel using the official Ngrok Python SDK.
 """
@@ -165,6 +165,12 @@ def load_or_rotate_worker_token(
     force_rotate: bool = False,
 ) -> Tuple[str, str]:
     abs_storage = os.path.abspath(storage_dir)
+    normalized_lower = abs_storage.replace("\\", "/").lower()
+    if "/content/drive" in normalized_lower or normalized_lower.startswith("/drive"):
+        raise ValueError(
+            "Refusing to persist worker bearer tokens inside Google Drive. "
+            "Keep worker storage in ephemeral local storage (/content/fl_worker_storage) or Colab Secrets."
+        )
     os.makedirs(abs_storage, exist_ok=True)
     secret_path = os.path.join(abs_storage, ".fl_worker_token")
 
@@ -298,7 +304,7 @@ def configure_colab_env(
 def run_colab_proof_gate(
     prompt: str = "Photorealistic Bollywood live-action scene: young Indian actor and actress standing in warm golden dusk light on a Mumbai rooftop, natural blinking, head turn, expressive smiling dialogue, realistic skin pores, 35mm cinema lens.",
     out_mp4_path: str = "/content/fl_worker_storage/colab_actor_proof.mp4",
-    duration_sec: int = 5,
+    duration_sec: int = 2,
     width: int = 832,
     height: int = 480,
     fps: int = 24,
@@ -309,7 +315,7 @@ def run_colab_proof_gate(
     abs_storage = os.path.abspath(storage_dir)
     os.makedirs(abs_storage, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
-    clamped = max(5, min(10, int(duration_sec)))
+    clamped = max(2, min(10, int(duration_sec)))
     return run_short_actor_visual_proof(
         prompt=prompt,
         out_mp4_path=out_mp4_path,
@@ -480,6 +486,52 @@ def verify_worker_public_health(
     raise RuntimeError(
         f"Public Ngrok health check failed at {health_url}: {type(last_err).__name__}: {last_err}"
     )
+
+
+def diagnose_worker_routes(
+    public_url: str,
+    token: str,
+    timeout_sec: int = 15,
+) -> Dict[str, Any]:
+    """
+    Runs safe diagnostics over both `/api/v1/health` and `/api/v1/health/`
+    and extracts GPU/weights/T2V/I2V status without ever logging secrets or tokens.
+    """
+    base = public_url.rstrip("/")
+    route_results: Dict[str, int] = {}
+    last_payload: Dict[str, Any] = {}
+    for suffix in ("/api/v1/health", "/api/v1/health/"):
+        req = Request(
+            f"{base}{suffix}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "ngrok-skip-browser-warning": "1",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urlopen(req, timeout=timeout_sec) as resp:
+                route_results[suffix] = int(resp.status)
+                last_payload = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as err:
+            route_results[suffix] = int(err.code)
+        except Exception:
+            route_results[suffix] = 0
+
+    return {
+        "worker_connected": route_results.get("/api/v1/health") == 200 and route_results.get("/api/v1/health/") == 200,
+        "routes": route_results,
+        "cuda_available": bool(last_payload.get("cuda_available", last_payload.get("capabilities", {}).get("gpu_available", False))),
+        "gpu_device": str(last_payload.get("gpu_device", last_payload.get("capabilities", {}).get("device_name", "Unknown"))),
+        "vram_mb": int(last_payload.get("vram_mb", last_payload.get("capabilities", {}).get("vram_mb", 0))),
+        "weights_downloaded": bool(last_payload.get("weights_downloaded", False)),
+        "model_loaded": bool(last_payload.get("model_loaded", False)),
+        "inference_ready": bool(last_payload.get("inference_ready", last_payload.get("photorealistic_ready", False))),
+        "t2v_ready": bool(last_payload.get("t2v_ready", False)),
+        "i2v_ready": bool(last_payload.get("i2v_ready", False)),
+        "token_fingerprint": str(last_payload.get("token_fingerprint", token_fingerprint(token))),
+    }
 
 
 def run_managed_worker_tunnel(

@@ -229,4 +229,99 @@ class WorkerIntegrationTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `normalizeWorkerBaseUrl strips paths queries fragments and saveAndTestWorkerConnection fixes race`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        assertEquals(
+            "https://my-t4.ngrok-free.app",
+            app.repository.normalizeWorkerBaseUrl("https://my-t4.ngrok-free.app/api/v1/health?foo=1#bar")
+        )
+        assertEquals(
+            "https://my-t4.ngrok-free.app",
+            app.repository.normalizeWorkerBaseUrl("http://my-t4.ngrok-free.app/api/v1/")
+        )
+        assertEquals(
+            "http://127.0.0.1:8787",
+            app.repository.normalizeWorkerBaseUrl("127.0.0.1:8787/health?ok=true")
+        )
+
+        val secretToken = "flk_SaveAndTestSecret_DoNotLeak999"
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val requestedPaths = mutableListOf<String>()
+        var mode = "healthy"
+        server.createContext("/") { ex ->
+            requestedPaths.add(ex.requestURI.path)
+            ex.requestBody.readBytes()
+            val auth = ex.requestHeaders.getFirst("Authorization") ?: ""
+            when (mode) {
+                "ngrok_offline" -> {
+                    val body = "<html><body>ERR_NGROK_3200: The endpoint is offline.</body></html>".toByteArray()
+                    ex.sendResponseHeaders(404, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "http_404" -> {
+                    val body = """{"detail":"Unknown GET route"}""".toByteArray()
+                    ex.sendResponseHeaders(404, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "http_429" -> {
+                    val body = """{"detail":"Too many requests"}""".toByteArray()
+                    ex.sendResponseHeaders(429, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                else -> {
+                    if (auth != "Bearer $secretToken") {
+                        val body = """{"detail":"Invalid token Bearer $secretToken"}""".toByteArray()
+                        ex.sendResponseHeaders(401, body.size.toLong())
+                        ex.responseBody.use { it.write(body) }
+                    } else {
+                        val body = """{"status":"ok","engine":"FL-Vision Colab T4","learned_model_ready":false,"active_i2v_engine":"fl-micronet-1.0-cpu","neural_i2v_ready":false,"photorealistic_ready":true,"photorealistic_backend":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","cuda_available":true,"gpu_device":"Tesla T4","vram_mb":15360,"weights_downloaded":true,"model_loaded":true,"inference_ready":true,"t2v_ready":true,"i2v_ready":false,"t2v_model":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
+                        ex.responseHeaders.add("Content-Type", "application/json")
+                        ex.sendResponseHeaders(200, body.size.toLong())
+                        ex.responseBody.use { it.write(body) }
+                    }
+                }
+            }
+        }
+        server.start()
+        val rawUrlWithPath = "http://127.0.0.1:${server.address.port}/api/v1/health?from=copy#frag"
+
+        try {
+            app.repository.updateWorkerSettings("", "")
+
+            // Atomic save-and-test strips /api/v1/health and connects cleanly on first call
+            val okHealth = app.repository.saveAndTestWorkerConnection(rawUrlWithPath, secretToken).getOrThrow()
+            assertEquals("Tesla T4", okHealth.gpuDevice)
+            assertEquals(true, okHealth.t2vReady)
+            assertEquals(false, okHealth.i2vReady)
+            assertEquals(listOf("/api/v1/health"), requestedPaths)
+
+            // Distinguishes ERR_NGROK_3200 without leaking tokens
+            mode = "ngrok_offline"
+            val errNgrok = app.repository.testWorkerHealth().exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected ERR_NGROK_3200 message, got: $errNgrok", errNgrok.contains("ERR_NGROK_3200"))
+            assertTrue(!errNgrok.contains(secretToken))
+
+            // Distinguishes generic 404 route error
+            mode = "http_404"
+            val err404 = app.repository.testWorkerHealth().exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected HTTP 404 message, got: $err404", err404.contains("HTTP 404"))
+
+            // Distinguishes 429 rate limit
+            mode = "http_429"
+            val err429 = app.repository.testWorkerHealth().exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected HTTP 429 message, got: $err429", err429.contains("HTTP 429"))
+
+            // Distinguishes 401 auth failure and NEVER leaks raw bearer token
+            mode = "healthy"
+            val wrongRes = app.repository.saveAndTestWorkerConnection(rawUrlWithPath, "wrong-secret")
+            val err401 = wrongRes.exceptionOrNull()?.message.orEmpty()
+            assertTrue("Expected HTTP 401 message, got: $err401", err401.contains("HTTP 401"))
+            assertTrue("Must never leak secret token in error text", !err401.contains(secretToken))
+        } finally {
+            app.repository.updateWorkerSettings("", "")
+            server.stop(0)
+        }
+    }
 }

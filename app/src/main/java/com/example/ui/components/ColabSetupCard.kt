@@ -179,14 +179,14 @@ fun ColabNotebookDownloadCard(
             }
             Text(
                 text = if (compact) {
-                    "Download $COLAB_NOTEBOOK_ASSET, upload on colab.research.google.com with T4 GPU + NGROK_AUTHTOKEN secret, tap Run all, then 1-Tap Auto-Pair in Step 6."
+                    "Download $COLAB_NOTEBOOK_ASSET, upload on colab.research.google.com with T4 GPU + NGROK_AUTHTOKEN secret, run Step 5 (2s proof) & Step 6, then pair in Engine Lab. Re-run Step 6 if Colab disconnects after inactivity."
                 } else {
-                    "Everything is packed inside one file ($COLAB_NOTEBOOK_ASSET) using stable Ngrok HTTPS:\n" +
+                    "Everything is packed inside one file ($COLAB_NOTEBOOK_ASSET) using Ngrok HTTPS:\n" +
                         "1. Tap 'Save .ipynb' below and upload to colab.research.google.com.\n" +
                         "2. Menu (☰) → Runtime → Change runtime type → T4 GPU → Save.\n" +
                         "3. Key icon (Secrets) → add NGROK_AUTHTOKEN (plus optional NGROK_DOMAIN & FL_WORKER_TOKEN) → enable Notebook access.\n" +
-                        "4. Tap Runtime → Run all (Step 5 shows your 5–10s real actor proof video first).\n" +
-                        "5. In Step 6, tap '1-Tap Auto-Pair in FaceLook App' or enter the Ngrok URL + 5-min Pairing Code above."
+                        "4. Tap Runtime → Run all (Step 5 creates an exact 2-second real human-actor proof MP4 first).\n" +
+                        "5. In Step 6, tap '1-Tap Auto-Pair in FaceLook App' or enter the Ngrok base URL + 5-min Pairing Code above. Note: Free Colab sessions expire after inactivity; re-run Step 6 to reconnect."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

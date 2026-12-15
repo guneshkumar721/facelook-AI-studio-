@@ -254,20 +254,47 @@ class WorkerRuntimeState:
         has_dit = any(r["model_id"] == "fl-dit-1.0" and r["is_trained"] for r in records)
         diffusers_status = probe_diffusers_i2v_status()
         photoreal_status = probe_photorealistic_cinema_status(self.storage_dir)
-        if photoreal_status.ready:
-            active_i2v = photoreal_status.backend_name
-        elif diffusers_status["ready"]:
+
+        # Keep T2V and I2V strictly separated so a T2V-only checkpoint (e.g. Wan2.1-T2V-1.3B)
+        # never falsely reports GPU Neural I2V as READY.
+        photoreal_i2v_ready = bool(photoreal_status.ready and photoreal_status.i2v_model)
+        if diffusers_status["ready"]:
             active_i2v = f"diffusers_gpu ({diffusers_status['configured_model']})"
+        elif photoreal_i2v_ready:
+            active_i2v = f"GPU I2V Diffusion ({photoreal_status.i2v_model})"
         elif has_dit and caps.gpu_available:
             active_i2v = "fl-dit-1.0-gpu"
         else:
             active_i2v = "fl-micronet-1.0-cpu"
-        neural_i2v_ready = bool(photoreal_status.ready or diffusers_status["ready"] or (has_dit and caps.gpu_available))
+
+        neural_i2v_ready = bool(diffusers_status["ready"] or photoreal_i2v_ready or (has_dit and caps.gpu_available))
+        t2v_ready = bool(photoreal_status.t2v_ready or (has_dit and caps.gpu_available))
+        cuda_available = bool((caps.backend == "cuda" and caps.gpu_available) or photoreal_status.cuda_available)
+        gpu_device_name = photoreal_status.gpu_device or caps.device_name
+        gpu_vram_mb = int(photoreal_status.vram_mb or caps.vram_mb)
+        weights_downloaded = bool(
+            photoreal_status.weights_downloaded
+            or diffusers_status["ready"]
+            or has_dit
+        )
+        inference_ready = bool(photoreal_status.ready or diffusers_status["ready"] or (has_dit and caps.gpu_available))
+
         return {
             "status": "ok",
             "engine": "FL-Vision Engine 1.0 (Unified Long-Context & FL-Cinema)",
             "token_fingerprint": token_fingerprint(self.expected_token),
             "capabilities": caps.to_dict(),
+            "cuda_available": cuda_available,
+            "gpu_device": gpu_device_name,
+            "vram_mb": gpu_vram_mb,
+            "weights_downloaded": weights_downloaded,
+            "model_loaded": photoreal_status.model_loaded,
+            "inference_ready": inference_ready,
+            "t2v_ready": t2v_ready,
+            "i2v_ready": neural_i2v_ready,
+            "t2v_model": photoreal_status.t2v_model,
+            "i2v_model": photoreal_status.i2v_model or diffusers_status.get("configured_model", ""),
+            "diagnostic_note": photoreal_status.diagnostic_note,
             "trained_models": records,
             "learned_model_ready": self.get_active_learned_checkpoint() is not None,
             "supported_resolutions": get_supported_resolutions(has_dit or photoreal_status.ready, caps.gpu_available, caps.vram_mb),
@@ -294,8 +321,8 @@ class WorkerRuntimeState:
                 },
                 {
                     "id": "diffusers-i2v",
-                    "ready": bool(diffusers_status["ready"]),
-                    "reason": diffusers_status["reason"],
+                    "ready": bool(diffusers_status["ready"] or photoreal_i2v_ready),
+                    "reason": diffusers_status["reason"] if not photoreal_i2v_ready else f"Configured: {photoreal_status.i2v_model}",
                 },
             ],
         }
@@ -306,7 +333,7 @@ class WorkerRuntimeState:
         width = max(64, int(body.get("width", 854)))
         height = max(64, int(body.get("height", 480)))
         fps = int(body.get("fps", 24))
-        duration_sec = max(5, min(10, int(body.get("duration_sec", 5))))
+        duration_sec = max(2, min(10, int(body.get("duration_sec", 2))))
         proj_dir = os.path.join(self.storage_dir, pid)
         os.makedirs(proj_dir, exist_ok=True)
         ref_path = self._save_reference_image(proj_dir, body.get("reference_image_base64"))
@@ -960,7 +987,7 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
         def do_GET(self) -> None:  # noqa: N802
             if not self._authorize():
                 return
-            path = self.path.split("?", 1)[0]
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
             try:
                 if path == "/api/v1/health":
                     self._send_json(200, state.health_payload())
@@ -1014,14 +1041,14 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                                 break
                             self.wfile.write(chunk)
                 else:
-                    self._send_json(404, {"detail": "Not found"})
+                    self._send_json(404, {"detail": f"Unknown GET route: {path}"})
             except KeyError:
                 self._send_json(404, {"detail": "Resource not found"})
             except ValueError as err:
                 self._send_json(400, {"detail": str(err)})
 
         def do_POST(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
             if path == "/api/v1/pairing/exchange":
                 ip = self.client_address[0] if self.client_address else "unknown"
                 if not state.limiter.allow(ip):
@@ -1071,7 +1098,7 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                     job_id = path[len("/api/v1/jobs/") : -len("/retry")]
                     self._send_json(202, state.retry_job(job_id))
                 else:
-                    self._send_json(404, {"detail": "Not found"})
+                    self._send_json(404, {"detail": f"Unknown POST route: {path}"})
             except KeyError:
                 self._send_json(404, {"detail": "Resource not found"})
             except ValueError as err:
@@ -1129,11 +1156,13 @@ def create_app():
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/health")
+    @app.get("/api/v1/health/")
     def health(request: Request, authorization: str = Header(default="")):
         enforce(request, authorization)
         return state.health_payload()
 
     @app.post("/api/v1/proof")
+    @app.post("/api/v1/proof/")
     async def run_proof(request: Request, authorization: str = Header(default="")):
         enforce(request, authorization)
         try:

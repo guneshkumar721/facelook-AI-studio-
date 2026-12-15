@@ -95,7 +95,12 @@ fun EngineLabScreen(
     onStopMobileComputeTask: () -> Unit = {},
     onImportLocalModelUri: (android.net.Uri) -> Unit = {},
     onPairWithCode: (String, String) -> Unit = { _, _ -> },
-    onRotateWorkerToken: () -> Unit = {}
+    onRotateWorkerToken: () -> Unit = {},
+    workerConnectionError: String? = null,
+    onSaveAndTestWorkerConnection: (String, String) -> Unit = { url, tok ->
+        onSaveWorkerSettings(url, tok)
+        onTestWorkerConnection()
+    }
 ) {
     var activeTab by remember { mutableIntStateOf(selectedTab) }
     LaunchedEffect(selectedTab) {
@@ -381,8 +386,7 @@ fun EngineLabScreen(
                                     }
                                     Button(
                                         onClick = {
-                                            onSaveWorkerSettings(workerUrl, workerToken)
-                                            onTestWorkerConnection()
+                                            onSaveAndTestWorkerConnection(workerUrl, workerToken)
                                         },
                                         enabled = !isBusy,
                                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("test_worker_btn")
@@ -391,8 +395,17 @@ fun EngineLabScreen(
                                     }
                                 }
                                 if (workerHealth != null) {
+                                    val gpuLabel = workerHealth.gpuDevice.ifBlank { workerHealth.capabilities.deviceName }
+                                    val vramMb = workerHealth.vramMb ?: workerHealth.capabilities.vramMb
+                                    val cudaReady = (workerHealth.cudaAvailable ?: workerHealth.capabilities.gpuAvailable)
+                                    val weightsReady = (workerHealth.weightsDownloaded ?: workerHealth.photorealisticReady)
+                                    val modelLoaded = (workerHealth.modelLoaded ?: workerHealth.photorealisticReady)
+                                    val inferenceReady = (workerHealth.inferenceReady ?: workerHealth.photorealisticReady)
+                                    val t2vReady = (workerHealth.t2vReady ?: workerHealth.photorealisticReady)
+                                    val i2vReady = (workerHealth.i2vReady ?: workerHealth.neuralI2vReady)
+
                                     StudioBadge(
-                                        text = "Online: ${workerHealth.capabilities.deviceName} (${workerHealth.capabilities.backend})",
+                                        text = "Worker Connected: $gpuLabel (${workerHealth.capabilities.backend})",
                                         accentColor = EmeraldReady
                                     )
                                     if (workerHealth.tokenFingerprint.isNotBlank()) {
@@ -411,17 +424,42 @@ fun EngineLabScreen(
                                         Text("Rotate Worker Bearer Token")
                                     }
                                     Text(
-                                        text = "Active I2V Backend: ${workerHealth.activeI2vEngine} • Neural GPU I2V: ${if (workerHealth.neuralI2vReady) "READY" else "Unavailable (CPU Prototype Only)"}",
+                                        text = "CUDA Available: ${if (cudaReady) "YES ($gpuLabel • ${vramMb} MB VRAM)" else "NO (CPU only)"}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (workerHealth.neuralI2vReady) EmeraldReady else AmberWarn,
+                                        color = if (cudaReady) EmeraldReady else CoralError,
+                                        modifier = Modifier.testTag("worker_cuda_status")
+                                    )
+                                    Text(
+                                        text = "Weights Downloaded: ${if (weightsReady) "YES" else "NO (Run Colab Step 4)"} • Model Loaded: ${if (modelLoaded) "YES" else "NO"} • Inference Ready: ${if (inferenceReady) "YES" else "NO"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (weightsReady && modelLoaded && inferenceReady) EmeraldReady else AmberWarn,
+                                        modifier = Modifier.testTag("worker_weights_inference_status")
+                                    )
+                                    Text(
+                                        text = "Text-to-Video (T2V): ${if (t2vReady) "READY (${workerHealth.t2vModel.ifBlank { workerHealth.photorealisticBackend }})" else "Unavailable"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (t2vReady) EmeraldReady else CoralError,
+                                        modifier = Modifier.testTag("worker_t2v_status")
+                                    )
+                                    Text(
+                                        text = "Active I2V Backend: ${workerHealth.activeI2vEngine} • Neural GPU I2V: ${if (i2vReady) "READY (${workerHealth.i2vModel.ifBlank { workerHealth.activeI2vEngine }})" else "Unavailable — T2V Only (${workerHealth.activeI2vEngine} fallback)"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (i2vReady) EmeraldReady else AmberWarn,
                                         modifier = Modifier.testTag("worker_i2v_status")
                                     )
                                     Text(
-                                        text = "Photorealistic Bollywood Live-Action: ${if (workerHealth.photorealisticReady) "READY (${workerHealth.photorealisticBackend})" else "BLOCKED (${workerHealth.photorealisticBackend})"}",
+                                        text = "Photorealistic Bollywood Live-Action: ${if (workerHealth.photorealisticReady && inferenceReady) "READY (${workerHealth.photorealisticBackend})" else "BLOCKED (${workerHealth.photorealisticBackend})"}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (workerHealth.photorealisticReady) EmeraldReady else CoralError,
+                                        color = if (workerHealth.photorealisticReady && inferenceReady) EmeraldReady else CoralError,
                                         modifier = Modifier.testTag("worker_photoreal_status")
                                     )
+                                    if (workerHealth.diagnosticNote.isNotBlank()) {
+                                        Text(
+                                            text = "Note: ${workerHealth.diagnosticNote}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     workerHealth.photorealisticMissing.forEach { miss ->
                                         Text(
                                             text = "• $miss",
@@ -430,6 +468,20 @@ fun EngineLabScreen(
                                         )
                                     }
                                 } else {
+                                    if (!workerConnectionError.isNullOrBlank()) {
+                                        Card(
+                                            colors = CardDefaults.cardColors(containerColor = CoralError.copy(alpha = 0.12f)),
+                                            border = BorderStroke(1.dp, CoralError.copy(alpha = 0.6f)),
+                                            modifier = Modifier.fillMaxWidth().testTag("worker_connection_error_card")
+                                        ) {
+                                            Text(
+                                                text = "Live Health Check Failed: $workerConnectionError",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CoralError,
+                                                modifier = Modifier.padding(10.dp)
+                                            )
+                                        }
+                                    }
                                     Text(
                                         text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file Colab notebook below, add NGROK_AUTHTOKEN in Colab Secrets, run on T4 GPU, and tap 1-Tap Auto-Pair (or enter the Ngrok HTTPS URL + Pairing Code above).",
                                         style = MaterialTheme.typography.labelSmall,
