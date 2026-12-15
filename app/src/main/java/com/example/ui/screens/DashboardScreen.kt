@@ -157,13 +157,13 @@ fun DashboardScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 QuickModeCard(
-                    title = "Feature-Length Cinema Studio (Up to 180 Min / 3 Hr)",
-                    subtitle = "FL-Scene Intelligence • Up to 900 scenes • Resumable >30m–180m MP4 assembly",
+                    title = "1-Click 3-Hour Bollywood Cinema (180 Min)",
+                    subtitle = "FL-Scene Intelligence • Live-Action Hindi Feature • 180m continuous MP4 assembly",
                     icon = Icons.Default.MovieCreation,
                     accent = VioletAccent,
                     tag = "dash_long_video_btn",
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { onLaunchCreate(ProjectMode.STORY_TO_VIDEO, 60) }
+                    onClick = { onLaunchCreate(ProjectMode.STORY_TO_VIDEO, 180) }
                 )
             }
         }

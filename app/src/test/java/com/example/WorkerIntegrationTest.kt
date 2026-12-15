@@ -324,4 +324,76 @@ class WorkerIntegrationTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `runPhotorealisticActorProof uses async proof_start job polling even before weights cached`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        val startCalls = AtomicInteger(0)
+        val jobPollCalls = AtomicInteger(0)
+        val syncProofCalls = AtomicInteger(0)
+        val downloadCalls = AtomicInteger(0)
+        val validMp4Bytes = byteArrayOf(0, 0, 0, 0x18) + "ftypmp42".toByteArray() +
+            byteArrayOf(0, 0, 0, 0) + "mp42isommoov".toByteArray() + ByteArray(64)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            ex.requestBody.readBytes()
+            when (path) {
+                "/api/v1/health" -> {
+                    val body = """{"status":"ok","engine":"FL-Vision Colab T4","learned_model_ready":false,"active_i2v_engine":"fl-micronet-1.0-cpu","neural_i2v_ready":false,"photorealistic_ready":true,"photorealistic_backend":"GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)","cuda_available":true,"gpu_device":"Tesla T4","vram_mb":15360,"weights_downloaded":false,"model_loaded":false,"inference_ready":true,"t2v_ready":true,"i2v_ready":false,"t2v_model":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/api/v1/proof/start" -> {
+                    startCalls.incrementAndGet()
+                    val body = """{"job_id":"wproof_async_1","project_id":"proof_async_t4","status":"queued","progress":0.05,"completed_scenes":0,"total_scenes":1,"model_checkpoint":"photorealistic_proof","error_message":"","export_ready":false,"scenes":[],"proof_result":null}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(202, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/api/v1/jobs/wproof_async_1" -> {
+                    val p = jobPollCalls.incrementAndGet()
+                    val body = if (p == 1) {
+                        """{"job_id":"wproof_async_1","project_id":"proof_async_t4","status":"running","progress":0.4,"completed_scenes":0,"total_scenes":1,"model_checkpoint":"photorealistic_proof","error_message":"","export_ready":false,"scenes":[],"proof_result":null}""".toByteArray()
+                    } else {
+                        """{"job_id":"wproof_async_1","project_id":"proof_async_t4","status":"completed","progress":1.0,"completed_scenes":1,"total_scenes":1,"model_checkpoint":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","error_message":"","export_ready":true,"scenes":[],"proof_result":{"project_id":"proof_async_t4","verified":true,"is_photorealistic":true,"backend_used":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","model_name":"Wan-AI/Wan2.1-T2V-1.3B-Diffusers","gpu_device":"Tesla T4","native_resolution":"832x480","frame_count":48,"duration_sec":2.0,"generation_duration_sec":18.4,"final_duration_sec":2.0,"fps":24.0,"texture_detail_score":0.045,"flat_fill_ratio":0.21,"mean_frame_delta":0.02,"proof_mp4_path":"/content/fl_worker_storage/proof_async_t4/actor_proof.mp4","proof_video_url":"/api/v1/proof/proof_async_t4/video","verification_result":"PASSED","blockers":[],"message":"Verified 2.00s photorealistic actor proof."}}""".toByteArray()
+                    }
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                }
+                "/api/v1/proof/proof_async_t4/video" -> {
+                    downloadCalls.incrementAndGet()
+                    ex.responseHeaders.add("Content-Type", "video/mp4")
+                    ex.sendResponseHeaders(200, validMp4Bytes.size.toLong())
+                    ex.responseBody.use { it.write(validMp4Bytes) }
+                }
+                "/api/v1/proof" -> {
+                    syncProofCalls.incrementAndGet()
+                    ex.sendResponseHeaders(500, -1)
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+        server.start()
+
+        try {
+            app.repository.updateWorkerSettings("http://127.0.0.1:${server.address.port}", "tok-async")
+            val proof = app.repository.runPhotorealisticActorProof(
+                promptOverride = "Photorealistic Bollywood hero in rain."
+            )
+            assertTrue("Expected async proof to verify cleanly: $proof", proof.verified)
+            assertTrue(proof.isPhotorealistic)
+            assertEquals(1, startCalls.get())
+            assertTrue("Expected polling on /api/v1/jobs/wproof_async_1", jobPollCalls.get() >= 2)
+            assertEquals("Should not fall back to synchronous /api/v1/proof when 202 works", 0, syncProofCalls.get())
+            assertEquals(1, downloadCalls.get())
+            assertTrue(File(proof.proofMp4Path).exists())
+        } finally {
+            app.repository.updateWorkerSettings("", "")
+            server.stop(0)
+        }
+    }
 }

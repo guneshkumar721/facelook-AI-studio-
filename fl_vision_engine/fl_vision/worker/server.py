@@ -7,6 +7,7 @@ Supports both:
 Endpoints:
   GET  /api/v1/health
   POST /api/v1/proof                     (Short Human-Actor Photorealistic Visual Proof)
+  POST /api/v1/proof/start               (Async Background 2s Actor Proof Job -> /api/v1/jobs/{job_id})
   POST /api/v1/generate                  (Unified Single-Prompt Continuous Video Job)
   POST /api/v1/storyboard
   POST /api/v1/projects/submit
@@ -352,6 +353,99 @@ class WorkerRuntimeState:
         result["proof_video_url"] = f"/api/v1/proof/{pid}/video" if result.get("verified") else ""
         return result
 
+    def start_proof_job(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        pid = sanitize_id(str(body.get("project_id", f"proof_{uuid.uuid4().hex[:8]}")))
+        prompt = str(body.get("prompt", "")).strip() or "Photorealistic Bollywood live-action human actor speaking expressively in cinematic lighting."
+        width = max(64, int(body.get("width", 854)))
+        height = max(64, int(body.get("height", 480)))
+        fps = int(body.get("fps", 24))
+        duration_sec = max(2, min(10, int(body.get("duration_sec", 2))))
+        proj_dir = os.path.join(self.storage_dir, pid)
+        os.makedirs(proj_dir, exist_ok=True)
+        ref_path = self._save_reference_image(proj_dir, body.get("reference_image_base64"))
+
+        job_id = f"wproof_{uuid.uuid4().hex[:10]}"
+        job_record = {
+            "job_id": job_id,
+            "project_id": pid,
+            "status": "queued",
+            "stage_label": "Starting 2-second photorealistic human-actor proof...",
+            "progress": 0.05,
+            "completed_scenes": 0,
+            "total_scenes": 1,
+            "current_window": 1,
+            "total_windows": 1,
+            "model_checkpoint": "photorealistic_proof",
+            "native_model_resolution": f"{width}x{height}",
+            "upscaled_resolution": f"{width}x{height}",
+            "final_encoded_resolution": f"{width}x{height}",
+            "world_memory_summary": "",
+            "error_message": "",
+            "export_ready": False,
+            "scenes": [],
+            "proof_result": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = job_record
+            self._job_flags[job_id] = {"pause": False, "cancel": False}
+
+        t = threading.Thread(
+            target=self._execute_proof_job,
+            args=(job_id, pid, prompt, width, height, fps, duration_sec, ref_path),
+            daemon=True,
+        )
+        t.start()
+        return self.get_job(job_id)
+
+    def _execute_proof_job(
+        self,
+        job_id: str,
+        pid: str,
+        prompt: str,
+        width: int,
+        height: int,
+        fps: int,
+        duration_sec: int,
+        ref_path: Optional[str],
+    ) -> None:
+        with self._lock:
+            rec = self._jobs[job_id]
+            rec["status"] = "running"
+            rec["stage_label"] = "Loading CUDA diffusion pipeline & generating 2s actor proof..."
+            rec["progress"] = 0.25
+        try:
+            proj_dir = os.path.join(self.storage_dir, pid)
+            os.makedirs(proj_dir, exist_ok=True)
+            proof_mp4 = os.path.join(proj_dir, "actor_proof.mp4")
+            result = run_short_actor_visual_proof(
+                prompt=prompt,
+                out_mp4_path=proof_mp4,
+                width=width,
+                height=height,
+                fps=fps,
+                duration_sec=duration_sec,
+                ref_image_path=ref_path,
+                storage_dir=self.storage_dir,
+            )
+            result["project_id"] = pid
+            result["proof_video_url"] = f"/api/v1/proof/{pid}/video" if result.get("verified") else ""
+            verified = bool(result.get("verified")) and bool(result.get("is_photorealistic"))
+            with self._lock:
+                rec["proof_result"] = result
+                rec["model_checkpoint"] = str(result.get("model_name") or result.get("backend_used") or "photorealistic_proof")
+                rec["native_model_resolution"] = str(result.get("native_resolution") or f"{width}x{height}")
+                rec["completed_scenes"] = 1 if verified else 0
+                rec["export_ready"] = verified
+                rec["progress"] = 1.0
+                rec["status"] = "completed" if verified else "failed"
+                rec["stage_label"] = "2s Actor Proof PASSED" if verified else "2s Actor Proof Blocked/Failed"
+                rec["error_message"] = "" if verified else str(result.get("message", "Photorealistic proof failed."))
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                rec["status"] = "failed"
+                rec["stage_label"] = "2s Actor Proof Failed"
+                rec["error_message"] = str(exc)
+
     def _validate_resolution_gate(self, export_width: int, export_height: int) -> None:
         caps = probe_compute_capabilities(self.storage_dir)
         records = [r for r in self.ckpt_mgr.load_registry() if r.is_trained]
@@ -478,6 +572,9 @@ class WorkerRuntimeState:
         total_duration_sec = int(body.get("total_duration_sec", target_minutes * 60))
         total_duration_sec = max(2, min(10800, total_duration_sec))
         window_sec = max(2, min(30, int(body.get("window_sec", 8))))
+        if require_photorealistic:
+            # Wan2.1 supports <=129 frames cleanly (~5-8s); keep each window <=8s so 180m (10,800s) is never truncated to 60m
+            window_sec = min(window_sec, 8)
         max_windows_override = body.get("max_windows_override")
         if max_windows_override is not None:
             max_windows_override = int(max_windows_override)
@@ -535,6 +632,7 @@ class WorkerRuntimeState:
         with open(motion_path, "w", encoding="utf-8") as mfh:
             json.dump([mp.to_dict() for mp in motion_plans], mfh, indent=2)
 
+        default_dur_cap = window_sec if require_photorealistic else 4
         start_payload = {
             "project_id": pid,
             "width": export_width,
@@ -546,7 +644,7 @@ class WorkerRuntimeState:
             "music_mood": body.get("music_mood", "ambient_cinema"),
             "simulate_fail_scene_index": body.get("simulate_fail_scene_index"),
             "unified_mode": True,
-            "per_window_duration_cap": int(body.get("per_window_duration_cap", 4)),
+            "per_window_duration_cap": int(body.get("per_window_duration_cap", default_dur_cap)),
             "world_memory_summary": world_state.summary(),
             "require_photorealistic": require_photorealistic,
         }
@@ -1073,6 +1171,9 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                 elif path == "/api/v1/proof":
                     body = self._read_json()
                     self._send_json(200, state.run_proof(body))
+                elif path == "/api/v1/proof/start":
+                    body = self._read_json()
+                    self._send_json(202, state.start_proof_job(body))
                 elif path == "/api/v1/generate":
                     body = self._read_json()
                     self._send_json(202, state.generate_unified(body))
@@ -1167,6 +1268,17 @@ def create_app():
         enforce(request, authorization)
         try:
             return state.run_proof(await request.json())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/v1/proof/start", status_code=202)
+    @app.post("/api/v1/proof/start/", status_code=202)
+    async def start_proof_job(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            return state.start_proof_job(await request.json())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:

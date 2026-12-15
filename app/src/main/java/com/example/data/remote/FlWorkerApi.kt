@@ -259,7 +259,8 @@ data class WorkerJobStatusResponse(
     @Json(name = "error_message") val errorMessage: String = "",
     @Json(name = "export_ready") val exportReady: Boolean = false,
     val scenes: List<WorkerSceneDto> = emptyList(),
-    @Json(name = "qc_report") val qcReport: WorkerQualityControlDto? = null
+    @Json(name = "qc_report") val qcReport: WorkerQualityControlDto? = null,
+    @Json(name = "proof_result") val proofResult: WorkerProofResponse? = null
 )
 
 interface FlWorkerApi {
@@ -271,6 +272,12 @@ interface FlWorkerApi {
         @Header("Authorization") bearerToken: String,
         @Body request: WorkerProofRequest
     ): WorkerProofResponse
+
+    @POST("api/v1/proof/start")
+    suspend fun startPhotorealisticProof(
+        @Header("Authorization") bearerToken: String,
+        @Body request: WorkerProofRequest
+    ): WorkerJobStatusResponse
 
     @Streaming
     @GET("api/v1/proof/{projectId}/video")

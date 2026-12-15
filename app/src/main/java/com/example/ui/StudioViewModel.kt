@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "StudioViewModel"
+        const val PROOF_PREVIEW_PROJECT_ID = "__proof_preview__"
     }
 
     private val app = application as FaceLookVisionApp
@@ -120,6 +121,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
+    private val healthRefreshInFlight = AtomicBoolean(false)
     private var activeSynthJob: Job? = null
 
     init {
@@ -163,12 +165,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             lower.contains("handshake")
     }
 
-    fun runShortActorVisualProof(projectId: String? = null, promptOverride: String? = null) {
+    fun refreshWorkerHealthIfConfigured(force: Boolean = false) {
+        if (!force && _workerHealth.value != null) return
+        if (!healthRefreshInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val saved = repo.studioSettings.firstOrNull()
+                if (saved != null && saved.workerBaseUrl.isNotBlank() && saved.workerToken.isNotBlank()) {
+                    repo.testWorkerHealth()
+                        .onSuccess { health ->
+                            _workerHealth.value = health
+                            _workerConnectionError.value = null
+                        }
+                        .onFailure { err ->
+                            _workerHealth.value = null
+                            _workerConnectionError.value = err.message ?: "Saved worker unreachable"
+                        }
+                }
+            } finally {
+                healthRefreshInFlight.set(false)
+            }
+        }
+    }
+
+    fun runShortActorVisualProof(
+        projectId: String? = null,
+        promptOverride: String? = null,
+        resolutionOverride: ResolutionPreset? = null
+    ) {
         viewModelScope.launch {
             _isBusy.value = true
             try {
-                val proof = repo.runPhotorealisticActorProof(projectId, promptOverride)
+                val proof = repo.runPhotorealisticActorProof(projectId, promptOverride, resolutionOverride)
                 _photorealisticProofResult.value = proof
+                repo.lastVerifiedWorkerHealth?.let { live ->
+                    _workerHealth.value = live
+                    _workerConnectionError.value = null
+                }
                 if (proof.verified && proof.isPhotorealistic) {
                     val dur = if (proof.finalDurationSec > 0f) proof.finalDurationSec else proof.durationSec
                     _statusBanner.value = "Photorealistic Actor Proof PASSED (${String.format("%.2f", dur)}s • ${proof.nativeResolution})"
@@ -420,6 +453,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     shouldCancel = { cancelRequested.get() },
                     onWorkerUpdate = { _workerJobState.value = it }
                 ).onSuccess { validation ->
+                    repo.lastVerifiedWorkerHealth?.let { live ->
+                        _workerHealth.value = live
+                        _workerConnectionError.value = null
+                    }
                     _lastExportValidation.value = validation
                     _statusBanner.value = "Film Ready: ${validation.message}"
                     refreshTelemetry()
@@ -430,6 +467,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (isTransportOrAuthError(msg)) {
                         _workerHealth.value = null
                         _workerConnectionError.value = msg
+                    } else {
+                        repo.lastVerifiedWorkerHealth?.let { live ->
+                            _workerHealth.value = live
+                            _workerConnectionError.value = null
+                        }
                     }
                     _statusBanner.value = msg
                     refreshTelemetry()
@@ -536,7 +578,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun exportProjectMp4(projectId: String, destinationUri: android.net.Uri) {
         viewModelScope.launch {
             _isBusy.value = true
-            repo.exportMp4ToUri(projectId, destinationUri)
+            val exportRes = if (projectId == PROOF_PREVIEW_PROJECT_ID) {
+                val proof = _photorealisticProofResult.value
+                val durMs = ((proof?.finalDurationSec ?: proof?.durationSec ?: 2f) * 1000f).toLong().coerceAtLeast(1000L)
+                repo.exportFileToUri(
+                    sourcePath = proof?.proofMp4Path.orEmpty(),
+                    destinationUri = destinationUri,
+                    fallbackDurationMs = durMs,
+                    fallbackResolution = proof?.nativeResolution?.ifBlank { "854x480" } ?: "854x480"
+                )
+            } else {
+                repo.exportMp4ToUri(projectId, destinationUri)
+            }
+            exportRes
                 .onSuccess { bytes ->
                     _statusBanner.value = "Exported MP4 (${com.example.engine.VideoMediaInspector.formatFileSize(bytes)}) cleanly."
                 }
@@ -550,6 +604,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteProject(projectId: String) {
         viewModelScope.launch {
+            if (projectId == PROOF_PREVIEW_PROJECT_ID) {
+                val path = _photorealisticProofResult.value?.proofMp4Path
+                if (!path.isNullOrBlank()) {
+                    runCatching { java.io.File(path).delete() }
+                }
+                _photorealisticProofResult.value = null
+                _statusBanner.value = "Proof preview deleted."
+                return@launch
+            }
             repo.deleteProject(projectId)
             if (_activeProjectId.value == projectId) {
                 _activeProjectId.value = null

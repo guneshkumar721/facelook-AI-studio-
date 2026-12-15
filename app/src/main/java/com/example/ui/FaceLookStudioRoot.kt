@@ -51,7 +51,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.PendingWorkerPairing
+import com.example.data.local.ProjectEntity
 import com.example.data.model.ProjectMode
+import com.example.data.model.ProjectStatus
 import com.example.ui.screens.CreateStudioScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EngineLabScreen
@@ -124,6 +126,9 @@ fun FaceLookStudioRoot(
         if (!isOnVideoPlayer && isPlayerFullscreen) {
             isPlayerFullscreen = false
         }
+        if (currentRoute == StudioDestination.CREATE.route || currentRoute == StudioDestination.ENGINE.route) {
+            viewModel.refreshWorkerHealthIfConfigured()
+        }
     }
 
     LaunchedEffect(pendingWorkerPairing) {
@@ -169,6 +174,12 @@ fun FaceLookStudioRoot(
     fun openVideoPlayer(projectId: String) {
         viewModel.selectProject(projectId)
         navController.navigate(videoPlayerRoute(projectId)) {
+            launchSingleTop = true
+        }
+    }
+
+    fun openProofPlayer() {
+        navController.navigate(videoPlayerRoute(StudioViewModel.PROOF_PREVIEW_PROJECT_ID)) {
             launchSingleTop = true
         }
     }
@@ -273,6 +284,7 @@ fun FaceLookStudioRoot(
                                 photorealisticProof = photorealisticProof,
                                 isBusy = isBusy,
                                 onRunActorProof = { p -> viewModel.runShortActorVisualProof(promptOverride = p) },
+                                onOpenProofPlayer = ::openProofPlayer,
                                 onOpenEngineCompute = ::openEngineComputeTab,
                                 onGenerateContinuousFilm = { title, prompt, mode, mins, scDur, res, ar, style, lang, mood, img, cam, fps, grade, ambient ->
                                     viewModel.createAndAutoGenerateFilm(
@@ -338,6 +350,7 @@ fun FaceLookStudioRoot(
                                 onRunLearnedWorker = { pid, retry -> viewModel.runLearnedWorkerPipeline(pid, retry) },
                                 onGoCreate = { navigateToTopTab(StudioDestination.CREATE) },
                                 onOpenVideoPlayer = ::openVideoPlayer,
+                                onOpenProofPlayer = ::openProofPlayer,
                                 onOpenEngineCompute = ::openEngineComputeTab
                             )
                         }
@@ -374,7 +387,8 @@ fun FaceLookStudioRoot(
                                 onToggleSafeMode = { viewModel.setSafeModeEnabled(it) },
                                 onRunLocalAiInference = { modelId -> viewModel.runLocalAiInferenceTest(modelId) },
                                 onStopMobileComputeTask = { viewModel.stopMobileComputeTask() },
-                                onImportLocalModelUri = { uri -> viewModel.importLocalQuantizedModel(uri) }
+                                onImportLocalModelUri = { uri -> viewModel.importLocalQuantizedModel(uri) },
+                                onRefreshWorkerHealth = { viewModel.refreshWorkerHealthIfConfigured() }
                             )
                         }
                         composable(StudioDestination.LIBRARY.route) {
@@ -398,16 +412,58 @@ fun FaceLookStudioRoot(
                             arguments = listOf(navArgument("projectId") { type = NavType.StringType })
                         ) { entry ->
                             val projectId = entry.arguments?.getString("projectId").orEmpty()
+                            val isProofPreview = projectId == StudioViewModel.PROOF_PREVIEW_PROJECT_ID
                             val playerProjectFlow = remember(projectId) { viewModel.observeProjectById(projectId) }
                             val fallbackProject = remember(projects, projectId) {
                                 projects.firstOrNull { it.id == projectId }
                             }
-                            val playerProject by playerProjectFlow.collectAsStateWithLifecycle(initialValue = fallbackProject)
+                            val observedPlayerProject by playerProjectFlow.collectAsStateWithLifecycle(initialValue = fallbackProject)
+                            val playerProject: ProjectEntity? = if (isProofPreview) {
+                                val proof = photorealisticProof
+                                if (proof != null && proof.proofMp4Path.isNotBlank()) {
+                                    val durSec = (if (proof.finalDurationSec > 0f) proof.finalDurationSec else proof.durationSec).toInt().coerceAtLeast(2)
+                                    val nowMs = System.currentTimeMillis()
+                                    ProjectEntity(
+                                        id = StudioViewModel.PROOF_PREVIEW_PROJECT_ID,
+                                        title = "2-Second Bollywood Actor Proof",
+                                        prompt = proof.message,
+                                        mode = ProjectMode.TEXT_TO_VIDEO.id,
+                                        targetMinutes = 1,
+                                        sceneDurationSec = durSec,
+                                        resolutionLabel = proof.nativeResolution.ifBlank { "854x480" },
+                                        aspectRatioLabel = "16:9",
+                                        visualStyle = "Photorealistic Bollywood Live-Action",
+                                        voiceLanguage = "hi",
+                                        musicMood = "None",
+                                        referenceImageUri = null,
+                                        characterBible = proof.modelName,
+                                        status = if (proof.verified) ProjectStatus.COMPLETED.id else ProjectStatus.FAILED.id,
+                                        completedScenes = if (proof.verified) 1 else 0,
+                                        totalScenes = 1,
+                                        finalMp4Path = proof.proofMp4Path,
+                                        srtPath = null,
+                                        voiceAudioPath = null,
+                                        errorMessage = if (proof.verified) null else proof.message,
+                                        fps = proof.fps.toInt().coerceAtLeast(24),
+                                        finalEncodedResolution = proof.nativeResolution,
+                                        createdAt = nowMs,
+                                        updatedAt = nowMs
+                                    )
+                                } else null
+                            } else {
+                                observedPlayerProject
+                            }
 
                             VideoPlayerScreen(
                                 project = playerProject,
                                 onBack = { navController.popBackStack() },
-                                onOpenTimeline = { pid -> openProjectTimeline(pid) },
+                                onOpenTimeline = { pid ->
+                                    if (pid == StudioViewModel.PROOF_PREVIEW_PROJECT_ID) {
+                                        navController.popBackStack()
+                                    } else {
+                                        openProjectTimeline(pid)
+                                    }
+                                },
                                 onRenameProject = { pid, title -> viewModel.renameProject(pid, title) },
                                 onExportProjectMp4 = { pid, destUri -> viewModel.exportProjectMp4(pid, destUri) },
                                 onDeleteProject = { pid -> viewModel.deleteProject(pid) },

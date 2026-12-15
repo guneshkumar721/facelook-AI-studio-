@@ -100,11 +100,17 @@ fun EngineLabScreen(
     onSaveAndTestWorkerConnection: (String, String) -> Unit = { url, tok ->
         onSaveWorkerSettings(url, tok)
         onTestWorkerConnection()
-    }
+    },
+    onRefreshWorkerHealth: () -> Unit = {}
 ) {
     var activeTab by remember { mutableIntStateOf(selectedTab) }
     LaunchedEffect(selectedTab) {
         activeTab = selectedTab
+    }
+    LaunchedEffect(activeTab, workerHealth, settings.workerBaseUrl, settings.workerToken) {
+        if (activeTab == 2 && workerHealth == null && settings.workerBaseUrl.isNotBlank() && settings.workerToken.isNotBlank()) {
+            onRefreshWorkerHealth()
+        }
     }
     fun selectTab(index: Int) {
         activeTab = index
@@ -483,7 +489,7 @@ fun EngineLabScreen(
                                         }
                                     }
                                     Text(
-                                        text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file Colab notebook below, add NGROK_AUTHTOKEN in Colab Secrets, run on T4 GPU, and tap 1-Tap Auto-Pair (or enter the Ngrok HTTPS URL + Pairing Code above).",
+                                        text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file notebook below, add NGROK_AUTHTOKEN in Colab (or Kaggle Free T4 x2 if Colab hits GPU quota limits), run on T4 GPU, and tap 1-Tap Auto-Pair (or enter the Ngrok HTTPS URL + Pairing Code above).",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = AmberWarn,
                                         modifier = Modifier.testTag("worker_photoreal_status")

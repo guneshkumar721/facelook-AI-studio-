@@ -835,6 +835,143 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertLessEqual(qc_2s.duration_sec, 2.25)
         dc._PIPELINE_CACHE.clear()
 
+    def test_async_proof_start_and_polling_and_180m_bollywood_window_duration(self) -> None:
+        import time
+        from unittest.mock import patch
+        import fl_vision.engines.diffusers_cinema as dc
+
+        # 1. Async POST /api/v1/proof/start on CPU fails closed via job status + proof_result
+        code_start, job_init = self._request(
+            "POST",
+            "/api/v1/proof/start",
+            {
+                "project_id": "async_proof_cpu",
+                "prompt": "Photorealistic Bollywood hero in rain.",
+                "visual_style": "Photorealistic Bollywood Live-Action",
+                "width": 854,
+                "height": 480,
+                "fps": 24,
+                "duration_sec": 2,
+            },
+        )
+        self.assertEqual(code_start, 202)
+        job_id = job_init["job_id"]
+        final_job = job_init
+        for _ in range(40):
+            _, final_job = self._request("GET", f"/api/v1/jobs/{job_id}")
+            if final_job["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(final_job["status"], "failed")
+        self.assertIsNotNone(final_job["proof_result"])
+        self.assertFalse(final_job["proof_result"]["verified"])
+
+        # 2. Async POST /api/v1/proof/start succeeds when CUDA proof succeeds and writes downloadable MP4
+        def _fake_proof(prompt, out_mp4_path, **kwargs):
+            os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
+            with open(out_mp4_path, "wb") as fh:
+                fh.write(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isommoov" + b"\x00" * 64)
+            return {
+                "verified": True,
+                "is_photorealistic": True,
+                "backend_used": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+                "model_name": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+                "gpu_device": "Tesla T4",
+                "native_resolution": "832x480",
+                "frame_count": 48,
+                "duration_sec": 2.0,
+                "final_duration_sec": 2.0,
+                "generation_duration_sec": 12.0,
+                "fps": 24.0,
+                "texture_detail_score": 0.04,
+                "flat_fill_ratio": 0.2,
+                "mean_frame_delta": 0.02,
+                "proof_mp4_path": out_mp4_path,
+                "verification_result": "PASSED",
+                "blockers": [],
+                "message": "Verified 2.00s photorealistic actor proof.",
+            }
+
+        with patch("fl_vision.worker.server.run_short_actor_visual_proof", side_effect=_fake_proof):
+            code_ok, job_ok_init = self._request(
+                "POST",
+                "/api/v1/proof/start",
+                {
+                    "project_id": "async_proof_gpu",
+                    "prompt": "Photorealistic Bollywood hero smiling.",
+                    "visual_style": "Photorealistic Bollywood Live-Action",
+                    "width": 832,
+                    "height": 480,
+                    "fps": 24,
+                    "duration_sec": 2,
+                },
+            )
+            self.assertEqual(code_ok, 202)
+            ok_job_id = job_ok_init["job_id"]
+            ok_job = job_ok_init
+            for _ in range(40):
+                _, ok_job = self._request("GET", f"/api/v1/jobs/{ok_job_id}")
+                if ok_job["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(ok_job["status"], "completed")
+            self.assertTrue(ok_job["proof_result"]["verified"])
+            self.assertEqual(ok_job["proof_result"]["proof_video_url"], "/api/v1/proof/async_proof_gpu/video")
+
+        # 3. 180-minute Bollywood generate_unified keeps window_sec=8 and per_window_duration_cap=8 (no 60m truncation)
+        ready_status = dc.PhotorealisticBackendStatus(
+            ready=True,
+            backend_name="GPU Video Diffusion (Wan-AI/Wan2.1-T2V-1.3B-Diffusers)",
+            t2v_model="Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+            i2v_model="",
+            portrait_model="",
+            gpu_available=True,
+            vram_mb=15360,
+            free_disk_gb=48.0,
+            torch_installed=True,
+            diffusers_installed=True,
+            transformers_installed=True,
+            pil_installed=True,
+            missing_requirements=[],
+            cuda_available=True,
+            weights_downloaded=True,
+            model_loaded=True,
+            inference_ready=True,
+            t2v_ready=True,
+            i2v_ready=False,
+            gpu_device="Tesla T4",
+            diagnostic_note="Ready",
+        )
+        captured_start = {}
+
+        def _fake_start_job(start_payload):
+            captured_start.update(start_payload)
+            return {"job_id": "wjob_180m_check", "project_id": start_payload["project_id"], "status": "running"}
+
+        with patch("fl_vision.worker.server.probe_photorealistic_cinema_status", return_value=ready_status), patch.object(
+            self.state, "start_job", side_effect=_fake_start_job
+        ):
+            code_gen, _ = self._request(
+                "POST",
+                "/api/v1/generate",
+                {
+                    "project_id": "bollywood_180m_cap_test",
+                    "title": "Dil Ki Dastaan",
+                    "prompt": "3 hour photorealistic Bollywood feature film.",
+                    "visual_style": "Photorealistic Bollywood Live-Action",
+                    "resolution": "480p",
+                    "target_minutes": 180,
+                    "window_sec": 12,
+                    "require_photorealistic": True,
+                },
+            )
+        self.assertEqual(code_gen, 202)
+        self.assertEqual(captured_start.get("per_window_duration_cap"), 8)
+        plan = self.state.orchestrator.load_storyboard("bollywood_180m_cap_test")
+        self.assertEqual(plan.scene_duration_sec, 8)
+        total_plan_sec = sum(sc.duration_sec for sc in plan.scenes)
+        self.assertGreaterEqual(total_plan_sec, 10800)
+
 
 if __name__ == "__main__":
     unittest.main()

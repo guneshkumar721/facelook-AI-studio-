@@ -120,7 +120,7 @@ def create_notebook_dict(engine_b64: str) -> dict:
                     "3. Tap **Runtime → Run all**.",
                     "4. Watch the **2-second live-action human actor proof MP4** in **Step 5** first (no synthetic fallback).",
                     "5. In **Step 6**, tap **1-Tap Auto-Pair FaceLook App** (or paste the Ngrok base URL + 5-min Pairing Code into **Engine → Compute & Settings**). Secrets are never printed or saved to Google Drive.",
-                    "6. *Colab Note:* Free GPU runtimes disconnect after inactivity — if the Ngrok tunnel expires, re-run Step 6 to get a fresh live session.",
+                    "6. *Colab / Quota Note:* Free GPU runtimes disconnect after inactivity — if the Ngrok tunnel expires, re-run Step 6. If Colab shows *'Cannot connect to GPU backend'* quota limit, upload this same `.ipynb` to **Kaggle Notebooks (Free T4 x2 GPU, 30 hrs/week)** and add `NGROK_AUTHTOKEN` in Kaggle Secrets.",
                 ]),
             },
             {
@@ -193,7 +193,7 @@ def create_notebook_dict(engine_b64: str) -> dict:
                     "#@title Step 4: Auto-Configure Pretrained Model & Secret-Safe Auth",
                     'MODEL_PROFILE = "auto"  #@param ["auto", "wan2.1-1.3b", "cogvideox-2b", "wan2.1-14b", "cogvideox-5b", "ltx-video"]',
                     'WORKER_PORT = 8787  #@param {type:"integer"}',
-                    'INFERENCE_STEPS = 20  #@param {type:"slider", min:15, max:50, step:1}',
+                    'INFERENCE_STEPS = 18  #@param {type:"slider", min:12, max:50, step:1}',
                     'ROTATE_WORKER_TOKEN = False  #@param {type:"boolean"}',
                     "",
                     "import os, sys",

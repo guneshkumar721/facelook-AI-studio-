@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -27,6 +28,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MovieCreation
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,10 +54,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import java.io.File
 import com.example.data.model.AmbientSoundPreset
 import com.example.data.model.AspectRatioPreset
 import com.example.data.model.CameraMotionPreset
@@ -87,6 +94,7 @@ fun CreateStudioScreen(
     photorealisticProof: WorkerProofResponse? = null,
     isBusy: Boolean,
     onRunActorProof: (String) -> Unit = {},
+    onOpenProofPlayer: () -> Unit = {},
     onOpenEngineCompute: () -> Unit = {},
     onGenerateContinuousFilm: (
         title: String,
@@ -154,10 +162,23 @@ fun CreateStudioScreen(
         VisualStylePreset.requiresPhotorealisticBackend(visualStyle.label, prompt)
     }
 
+    val context = LocalContext.current
     LaunchedEffect(initialMode, initialMinutes) {
         mode = initialMode
         targetMinutes = initialMinutes
         userPickedDuration = initialMinutes > 1
+        if (initialMinutes >= 180) {
+            sceneDurationSec = 8
+            visualStyle = VisualStylePreset.BOLLYWOOD_LIVE_ACTION
+            voiceLanguage = VoiceLanguage.HINDI
+            fps = FpsPreset.FPS_24
+            if (title.isBlank()) {
+                title = "Dil Ki Dastaan (3-Hr Bollywood)"
+            }
+            if (prompt.isBlank()) {
+                prompt = "Photorealistic 35mm live-action Bollywood romantic action drama across rain-lit Mumbai Marine Drive and snowy Shimla hills: Indian hero and heroine with expressive natural faces, Hindi dialogue, warm cinema lighting, and smooth dolly tracking shots."
+            }
+        }
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -404,7 +425,57 @@ fun CreateStudioScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            if (photorealisticProof.proofMp4Path.isNotBlank()) {
+                            val localProofFile = remember(photorealisticProof.proofMp4Path) {
+                                photorealisticProof.proofMp4Path.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 32L }
+                            }
+                            if (localProofFile != null) {
+                                Text(
+                                    text = "Saved 2s Proof MP4: ${localProofFile.name} (${localProofFile.length() / 1024} KB)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanPulse
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = onOpenProofPlayer,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("watch_actor_proof_btn")
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Watch 2s Proof MP4")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    localProofFile
+                                                )
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "video/mp4"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(shareIntent, "Share 2-Second Bollywood Proof"))
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("share_actor_proof_btn")
+                                    ) {
+                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Share Proof")
+                                    }
+                                }
+                            } else if (photorealisticProof.proofMp4Path.isNotBlank()) {
                                 Text(
                                     text = "MP4 Output: ${photorealisticProof.proofMp4Path}",
                                     style = MaterialTheme.typography.labelSmall,
@@ -429,6 +500,32 @@ fun CreateStudioScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            mode = ProjectMode.STORY_TO_VIDEO
+                            targetMinutes = 180
+                            userPickedDuration = true
+                            sceneDurationSec = 8
+                            visualStyle = VisualStylePreset.BOLLYWOOD_LIVE_ACTION
+                            voiceLanguage = VoiceLanguage.HINDI
+                            fps = FpsPreset.FPS_24
+                            colorGrade = ColorGradePreset.TEAL_ORANGE
+                            if (title.isBlank()) {
+                                title = "Dil Ki Dastaan (3-Hr Bollywood)"
+                            }
+                            if (prompt.isBlank()) {
+                                prompt = "Photorealistic 35mm live-action Bollywood romantic action drama across rain-lit Mumbai Marine Drive and snowy Shimla hills: Indian hero and heroine with expressive natural faces, Hindi dialogue, warm cinema lighting, and smooth dolly tracking shots."
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("bollywood_3hr_preset_btn")
+                    ) {
+                        Icon(Icons.Default.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Load 1-Click 3-Hour Bollywood Feature Preset (180m)")
+                    }
                     Text(
                         text = "Project Length: $targetMinutes min (${targetMinutes * 60}s • $estimatedScenes scenes @ ${sceneDurationSec}s • up to 180m / 3 hr)",
                         style = MaterialTheme.typography.titleMedium

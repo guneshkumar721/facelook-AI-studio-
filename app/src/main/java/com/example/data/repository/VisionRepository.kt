@@ -64,6 +64,10 @@ class VisionRepository(
         private const val TAG = "VisionRepository"
     }
 
+    @Volatile
+    var lastVerifiedWorkerHealth: WorkerHealthResponse? = null
+        private set
+
     val allProjects: Flow<List<ProjectEntity>> = db.projectDao().observeAllProjects()
     val recentJobs: Flow<List<GenerationJobEntity>> = db.generationJobDao().observeRecentJobs()
     val models: Flow<List<ModelVersionEntity>> = db.modelRegistryDao().observeModels()
@@ -783,7 +787,10 @@ class VisionRepository(
         val scenes = db.sceneDao().getScenes(project.id).sortedBy { it.sceneIndex }
 
         val rawResult = runCatching {
-            val health = api.getHealth(bearer)
+            val health = runCatching { api.getHealth(bearer) }
+                .onSuccess { lastVerifiedWorkerHealth = it }
+                .onFailure { lastVerifiedWorkerHealth = null }
+                .getOrThrow()
             if (!health.learnedModelReady && !health.photorealisticReady && !health.neuralI2vReady) {
                 throw IllegalStateException("Worker has no trained neural checkpoint or photorealistic GPU diffusion model loaded.")
             }
@@ -1064,6 +1071,41 @@ class VisionRepository(
         }
     }
 
+    suspend fun exportFileToUri(
+        sourcePath: String,
+        destinationUri: android.net.Uri,
+        fallbackDurationMs: Long = 2000L,
+        fallbackResolution: String = "854x480"
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (sourcePath.isBlank()) {
+                throw IllegalStateException("No generated MP4 file path found.")
+            }
+            val meta = VideoMediaInspector.inspectVideoSource(
+                context = context,
+                pathOrUri = sourcePath,
+                fallbackDurationMs = fallbackDurationMs,
+                fallbackResolution = fallbackResolution
+            )
+            if (!meta.isPlayable) {
+                throw IllegalStateException(meta.errorMessage ?: "Source MP4 cannot be exported.")
+            }
+            var copiedBytes = 0L
+            val outStream = context.contentResolver.openOutputStream(destinationUri)
+                ?: throw IllegalStateException("Could not open export destination.")
+            outStream.use { dest ->
+                File(sourcePath).inputStream().use { src ->
+                    copiedBytes = src.copyTo(dest)
+                }
+                dest.flush()
+            }
+            if (copiedBytes <= 0L) {
+                throw IllegalStateException("Exported file is empty (0 bytes).")
+            }
+            copiedBytes
+        }
+    }
+
     fun inspectProjectVideo(project: ProjectEntity): com.example.engine.VideoMediaInspector.VideoFileMetadata {
         val fallbackMs = if (project.totalScenes > 0) {
             project.totalScenes * project.sceneDurationSec.coerceAtLeast(1) * 1000L
@@ -1148,8 +1190,14 @@ class VisionRepository(
             api.getHealth("Bearer ${current.workerToken}")
         }
         res.fold(
-            onSuccess = { Result.success(it) },
-            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+            onSuccess = {
+                lastVerifiedWorkerHealth = it
+                Result.success(it)
+            },
+            onFailure = { err ->
+                lastVerifiedWorkerHealth = null
+                Result.failure(IllegalStateException(classifyWorkerError(err), err))
+            }
         )
     }
 
@@ -1175,8 +1223,14 @@ class VisionRepository(
             FlWorkerApi.create(resolvedUrl).getHealth("Bearer ${exchanged.token}")
         }
         res.fold(
-            onSuccess = { Result.success(it) },
-            onFailure = { err -> Result.failure(IllegalStateException(classifyWorkerError(err), err)) }
+            onSuccess = {
+                lastVerifiedWorkerHealth = it
+                Result.success(it)
+            },
+            onFailure = { err ->
+                lastVerifiedWorkerHealth = null
+                Result.failure(IllegalStateException(classifyWorkerError(err), err))
+            }
         )
     }
 
@@ -1205,15 +1259,22 @@ class VisionRepository(
      * Step-5 Requirement: Short 2-second realistic human-actor visual proof BEFORE generating any full movie.
      * Fails closed with exact hardware/model blockers when no GPU photorealistic diffusion model is available.
      */
-    suspend fun runPhotorealisticActorProof(projectId: String? = null, promptOverride: String? = null): WorkerProofResponse =
+    suspend fun runPhotorealisticActorProof(
+        projectId: String? = null,
+        promptOverride: String? = null,
+        resolutionOverride: ResolutionPreset? = null
+    ): WorkerProofResponse =
         withContext(Dispatchers.IO) {
             val current = settings.settingsFlow.first()
             val project = projectId?.let { db.projectDao().getProject(it) }
-            val resPreset = ResolutionPreset.fromLabel(project?.resolutionLabel ?: ResolutionPreset.FHD_1080.label)
+            val resPreset = resolutionOverride
+                ?: project?.resolutionLabel?.let { ResolutionPreset.fromLabel(it) }
+                ?: ResolutionPreset.SD_480
             val hardwareCaps = visionCore.probeHardware()
             val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
 
             if (baseUrl.isBlank()) {
+                lastVerifiedWorkerHealth = null
                 val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, null, resPreset)
                 return@withContext WorkerProofResponse(
                     verified = false,
@@ -1236,6 +1297,7 @@ class VisionRepository(
             val api = FlWorkerApi.create(baseUrl)
             val healthResult = runCatching { api.getHealth(bearer) }
             val health = healthResult.getOrNull()
+            lastVerifiedWorkerHealth = health
             val readiness = FlCinemaEngine.evaluatePhotorealisticReadiness(hardwareCaps, health, resPreset)
             if (health == null || !readiness.ready) {
                 val extraErr = healthResult.exceptionOrNull()?.let { "Worker connection failed ($baseUrl): ${classifyWorkerError(it)}" }
@@ -1314,19 +1376,56 @@ class VisionRepository(
         fps: Int,
         refB64: String?
     ): WorkerProofResponse {
-        val proof = api.runPhotorealisticProof(
-            bearerToken = bearer,
-            request = WorkerProofRequest(
-                projectId = projectId,
-                prompt = prompt,
-                visualStyle = visualStyle,
-                width = reqWidth,
-                height = reqHeight,
-                fps = fps,
-                durationSec = 2,
-                referenceImageBase64 = refB64
-            )
+        val request = WorkerProofRequest(
+            projectId = projectId,
+            prompt = prompt,
+            visualStyle = visualStyle,
+            width = reqWidth,
+            height = reqHeight,
+            fps = fps,
+            durationSec = 2,
+            referenceImageBase64 = refB64
         )
+        val startJobRes = runCatching { api.startPhotorealisticProof(bearer, request) }
+        val proof: WorkerProofResponse = if (startJobRes.isSuccess) {
+            var job = startJobRes.getOrThrow()
+            var polls = 0
+            var transientErrors = 0
+            while (job.status !in listOf("completed", "failed", "cancelled") && polls < 600) {
+                kotlinx.coroutines.delay(1500L)
+                val poll = runCatching { api.getJobStatus(bearer, job.jobId) }
+                if (poll.isSuccess) {
+                    transientErrors = 0
+                    job = poll.getOrThrow()
+                } else {
+                    transientErrors++
+                    if (transientErrors >= 5) {
+                        throw poll.exceptionOrNull()
+                            ?: IllegalStateException("Lost connection to worker while generating 2s actor proof.")
+                    }
+                }
+                polls++
+            }
+            job.proofResult ?: if (job.status == "failed") {
+                WorkerProofResponse(
+                    projectId = projectId,
+                    verified = false,
+                    isPhotorealistic = false,
+                    verificationResult = "FAILED",
+                    blockers = listOf(job.errorMessage.ifBlank { "2s actor proof failed on worker." }),
+                    message = job.errorMessage.ifBlank { "2s actor proof failed on worker." }
+                )
+            } else {
+                throw IllegalStateException("Worker proof job completed without a proof result payload.")
+            }
+        } else {
+            val err = startJobRes.exceptionOrNull()!!
+            if (err is HttpException && err.code() == 404) {
+                api.runPhotorealisticProof(bearerToken = bearer, request = request)
+            } else {
+                throw err
+            }
+        }
         if (!proof.verified || !proof.isPhotorealistic) {
             return proof
         }

@@ -102,7 +102,10 @@ object FlCinemaEngine {
         } == true
         val workerGpu = (workerHealth?.cudaAvailable ?: workerHealth?.capabilities?.gpuAvailable) == true
         val workerVram = workerHealth?.vramMb ?: workerHealth?.capabilities?.vramMb ?: 0
-        val weightsReady = (workerHealth?.weightsDownloaded ?: workerHealth?.photorealisticReady) == true || hasTrainedDit
+        val weightsCached = (workerHealth?.weightsDownloaded == true) || hasTrainedDit
+        val weightsAutoDownloadConfigured = workerHealth?.photorealisticReady == true &&
+            (workerHealth.t2vModel.isNotBlank() || workerHealth.i2vModel.isNotBlank() || workerHealth.photorealisticBackend != "unavailable")
+        val weightsReady = weightsCached || weightsAutoDownloadConfigured
         val inferenceReady = (workerHealth?.inferenceReady ?: workerHealth?.photorealisticReady) == true
         val workerPhotorealReady = workerHealth?.photorealisticReady == true && workerGpu && weightsReady && inferenceReady
 
@@ -129,9 +132,9 @@ object FlCinemaEngine {
                 blockers.add("Insufficient GPU VRAM (${workerVram} MB < ${targetResolution.minGpuVramMb} MB required for ${targetResolution.label}).")
             }
             if (!weightsReady) {
-                blockers.add("Model weights are not downloaded on worker cache yet (active=${workerHealth.photorealisticBackend}). Run Colab Step 4 first.")
+                blockers.add("Model weights are not downloaded or configured on worker yet (active=${workerHealth.photorealisticBackend}). Run Colab Step 4 first.")
             } else if (!inferenceReady && !hasTrainedDit) {
-                blockers.add("Photorealistic diffusion pipeline not loaded or inference not verified yet (active=${workerHealth.photorealisticBackend}).")
+                blockers.add("Photorealistic diffusion pipeline not ready yet (active=${workerHealth.photorealisticBackend}).")
             }
             workerHealth.photorealisticMissing.forEach { missing ->
                 if (blockers.none { it.contains(missing, ignoreCase = true) }) {
@@ -144,9 +147,9 @@ object FlCinemaEngine {
             ?: workerHealth?.capabilities?.deviceName
             ?: "Unknown GPU"
         val backendName = when {
-            workerPhotorealReady -> workerHealth?.photorealisticBackend ?: "GPU Diffusion"
+            workerPhotorealReady -> workerHealth.photorealisticBackend
             hasTrainedDit && workerGpu -> "FL-DiT 1.0 (CUDA ${workerVram} MB)"
-            workerHealth != null && workerGpu && !weightsReady -> "Worker CUDA ($deviceLabel) — Weights Not Downloaded"
+            workerHealth != null && workerGpu && !weightsReady -> "Worker CUDA ($deviceLabel) — Weights Not Configured"
             workerHealth != null -> "Worker CPU Prototype (${workerHealth.activeI2vEngine}) — Not Photorealistic"
             else -> "On-Device CPU Only (${hardwareCaps.cpuCores} cores) — No Photorealistic Diffusion"
         }

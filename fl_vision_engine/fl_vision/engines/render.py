@@ -79,10 +79,10 @@ class FLRenderEngine:
             for p in clip_paths:
                 escaped = os.path.abspath(p).replace("'", "'\\''")
                 fh.write(f"file '{escaped}'\n")
-        cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list]
+        cmd = ["ffmpeg", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", concat_list]
         if srt_path and os.path.exists(srt_path):
             cmd.extend(["-i", srt_path, "-c:s", "mov_text"])
-        cmd.extend(["-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", output_mp4])
+        cmd.extend(["-c:v", "copy", "-c:a", "copy", "-max_muxing_queue_size", "4096", "-movflags", "+faststart", output_mp4])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg concat failed: {proc.stderr[-300:]}")

@@ -103,6 +103,7 @@ fun TimelineWorkspaceScreen(
     onRunLearnedWorker: (String, Boolean) -> Unit,
     onGoCreate: () -> Unit,
     onOpenVideoPlayer: (String) -> Unit = {},
+    onOpenProofPlayer: () -> Unit = {},
     onOpenEngineCompute: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -250,7 +251,53 @@ fun TimelineWorkspaceScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (photorealisticProof.verified) EmeraldReady else CoralError
                         )
-                        if (photorealisticProof.proofMp4Path.isNotBlank()) {
+                        val proofFile = remember(photorealisticProof.proofMp4Path) {
+                            photorealisticProof.proofMp4Path.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 32L }
+                        }
+                        if (proofFile != null) {
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onOpenProofPlayer,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("timeline_watch_proof_btn")
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Watch 2s Proof MP4")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                proofFile
+                                            )
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "video/mp4"
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share 2-Second Bollywood Proof"))
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("timeline_share_proof_btn")
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Share Proof")
+                                }
+                            }
+                        } else if (photorealisticProof.proofMp4Path.isNotBlank()) {
                             Text(
                                 text = "Proof MP4: ${photorealisticProof.proofMp4Path}",
                                 style = MaterialTheme.typography.labelSmall,
