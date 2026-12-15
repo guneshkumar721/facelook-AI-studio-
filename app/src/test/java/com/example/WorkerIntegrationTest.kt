@@ -139,4 +139,94 @@ class WorkerIntegrationTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `android repository exchanges one-time pairing code verifies health and rotates bearer token cleanly`() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<FaceLookVisionApp>()
+        var currentSecret = "flk_InitialColabNgrokSecret_123456"
+        var pairingCodeAvailable = true
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val bodyText = ex.requestBody.readBytes().decodeToString()
+            if (path == "/api/v1/pairing/exchange") {
+                if (pairingCodeAvailable && bodyText.contains("PAIR-ABCD-1234")) {
+                    pairingCodeAvailable = false
+                    val resp = """{"worker_url":"$baseUrl","token":"$currentSecret","token_fingerprint":"sha256:init1234","paired":true}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                } else {
+                    val err = """{"detail":"Invalid or already used pairing code"}""".toByteArray()
+                    ex.sendResponseHeaders(401, err.size.toLong())
+                    ex.responseBody.use { it.write(err) }
+                }
+                return@createContext
+            }
+
+            val auth = ex.requestHeaders.getFirst("Authorization") ?: ""
+            if (auth != "Bearer $currentSecret") {
+                val err = """{"detail":"Unauthorized"}""".toByteArray()
+                ex.sendResponseHeaders(401, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
+
+            when (path) {
+                "/api/v1/health" -> {
+                    val resp = """{"status":"ok","engine":"FL-Vision Colab T4","token_fingerprint":"sha256:verified99","learned_model_ready":true,"photorealistic_ready":true,"capabilities":{"backend":"cuda","device_name":"Tesla T4","gpu_available":true,"vram_mb":15360,"cpu_cores":2,"free_disk_mb":48000,"heavy_generation_ready":true,"recommendation":"Ready"}}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                "/api/v1/auth/rotate" -> {
+                    currentSecret = "flk_RotatedColabNgrokSecret_999999"
+                    val resp = """{"token":"$currentSecret","token_fingerprint":"sha256:rot999999","rotated":true}""".toByteArray()
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, resp.size.toLong())
+                    ex.responseBody.use { it.write(resp) }
+                }
+                else -> ex.sendResponseHeaders(404, -1)
+            }
+        }
+        server.start()
+
+        try {
+            app.repository.updateWorkerSettings("", "")
+
+            // Normalize ngrok scheme automatically without losing localhost support
+            assertEquals(
+                "https://my-t4.ngrok-free.app",
+                app.repository.normalizeWorkerBaseUrl("http://my-t4.ngrok-free.app/")
+            )
+            assertEquals(
+                "https://my-t4.ngrok-free.app",
+                app.repository.normalizeWorkerBaseUrl("my-t4.ngrok-free.app")
+            )
+            assertEquals(
+                "http://127.0.0.1:8787",
+                app.repository.normalizeWorkerBaseUrl("127.0.0.1:8787/")
+            )
+
+            // Pair once via 5-min one-time code -> saves token & verifies /api/v1/health
+            val pairedHealth = app.repository.pairWorkerWithCode(baseUrl, "PAIR-ABCD-1234").getOrThrow()
+            assertEquals("Tesla T4", pairedHealth.capabilities.deviceName)
+            assertEquals("sha256:verified99", pairedHealth.tokenFingerprint)
+
+            // Second exchange attempt with same single-use code fails 401
+            assertTrue(app.repository.pairWorkerWithCode(baseUrl, "PAIR-ABCD-1234").isFailure)
+
+            // Rotate Bearer token cleanly -> old secret invalidated, new secret passes health
+            val rotatedFp = app.repository.rotateWorkerToken().getOrThrow()
+            assertEquals("sha256:rot999999", rotatedFp)
+            val savedAfterRotate = app.repository.studioSettings.first()
+            assertEquals("flk_RotatedColabNgrokSecret_999999", savedAfterRotate.workerToken)
+            assertTrue(app.repository.testWorkerHealth().isSuccess)
+        } finally {
+            app.repository.updateWorkerSettings("", "")
+            server.stop(0)
+        }
+    }
 }

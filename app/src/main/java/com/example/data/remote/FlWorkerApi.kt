@@ -98,7 +98,28 @@ data class WorkerHealthResponse(
     @Json(name = "photorealistic_ready") val photorealisticReady: Boolean = false,
     @Json(name = "photorealistic_backend") val photorealisticBackend: String = "unavailable",
     @Json(name = "photorealistic_missing") val photorealisticMissing: List<String> = emptyList(),
-    @Json(name = "max_duration_minutes") val maxDurationMinutes: Int = 180
+    @Json(name = "max_duration_minutes") val maxDurationMinutes: Int = 180,
+    @Json(name = "token_fingerprint") val tokenFingerprint: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerPairingExchangeRequest(
+    @Json(name = "pairing_code") val pairingCode: String
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerPairingExchangeResponse(
+    @Json(name = "worker_url") val workerUrl: String = "",
+    val token: String = "",
+    @Json(name = "token_fingerprint") val tokenFingerprint: String = "",
+    val paired: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class WorkerTokenRotateResponse(
+    val token: String = "",
+    @Json(name = "token_fingerprint") val tokenFingerprint: String = "",
+    val rotated: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -307,6 +328,16 @@ interface FlWorkerApi {
         @Path("projectId") projectId: String
     ): WorkerQualityControlDto
 
+    @POST("api/v1/pairing/exchange")
+    suspend fun exchangePairingCode(
+        @Body request: WorkerPairingExchangeRequest
+    ): WorkerPairingExchangeResponse
+
+    @POST("api/v1/auth/rotate")
+    suspend fun rotateWorkerToken(
+        @Header("Authorization") bearerToken: String
+    ): WorkerTokenRotateResponse
+
     companion object {
         fun create(baseUrl: String): FlWorkerApi {
             val normalized = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
@@ -314,6 +345,12 @@ interface FlWorkerApi {
                 .add(KotlinJsonAdapterFactory())
                 .build()
             val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request().newBuilder()
+                        .header("ngrok-skip-browser-warning", "1")
+                        .build()
+                    chain.proceed(req)
+                }
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(600, TimeUnit.SECONDS)
                 .writeTimeout(120, TimeUnit.SECONDS)

@@ -71,6 +71,11 @@ object FlCharacterStageRenderer {
         )
     }
 
+    suspend fun enhanceStageFrameWithMobileCompute(bitmap: android.graphics.Bitmap): com.example.engine.compute.CooperativeWorkloadResult? {
+        val engine = com.example.engine.compute.MobileComputeCoordinator.instance ?: return null
+        return engine.enhanceFrameCooperativelyIfEnabled(bitmap)
+    }
+
     fun renderSceneFrame(
         canvas: Canvas,
         w: Float,

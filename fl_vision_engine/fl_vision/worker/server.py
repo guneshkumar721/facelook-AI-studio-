@@ -28,11 +28,13 @@ Security:
 
 import base64
 from collections import defaultdict, deque
+import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -111,6 +113,13 @@ class SlidingWindowRateLimiter:
             return True
 
 
+def token_fingerprint(token: str) -> str:
+    if not token:
+        return "none"
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+    return f"sha256:{digest}"
+
+
 def verify_bearer_token(auth_header: str, expected_token: str) -> bool:
     if not expected_token:
         return False
@@ -138,7 +147,93 @@ class WorkerRuntimeState:
         self.ckpt_mgr = CheckpointManager(self.checkpoint_dir)
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._job_flags: Dict[str, Dict[str, bool]] = {}
+        self._pairing_codes: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
+
+    def issue_pairing_code(self, public_url: str = "", ttl_sec: int = 300) -> Dict[str, Any]:
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        raw = "".join(secrets.choice(alphabet) for _ in range(16))
+        formatted = f"{raw[0:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12:16]}"
+        ttl = max(60, min(900, int(ttl_sec)))
+        now = time.time()
+        with self._lock:
+            self._pairing_codes = {
+                k: v for k, v in self._pairing_codes.items() if v["expires_at"] > now
+            }
+            if len(self._pairing_codes) >= 3:
+                oldest = min(self._pairing_codes.keys(), key=lambda k: self._pairing_codes[k]["created_at"])
+                self._pairing_codes.pop(oldest, None)
+            pid = uuid.uuid4().hex
+            self._pairing_codes[pid] = {
+                "normalized_code": raw,
+                "worker_url": public_url.strip().rstrip("/"),
+                "created_at": now,
+                "expires_at": now + ttl,
+                "failed_attempts": 0,
+            }
+        return {
+            "code": formatted,
+            "expires_in_sec": ttl,
+            "worker_url": public_url.strip().rstrip("/"),
+            "token_fingerprint": token_fingerprint(self.expected_token),
+        }
+
+    def exchange_pairing_code(self, provided_code: str) -> Dict[str, Any]:
+        normalized = re.sub(r"[^A-Z0-9]", "", str(provided_code or "").upper())
+        if len(normalized) < 8:
+            raise PermissionError("Invalid or malformed pairing code.")
+        now = time.time()
+        with self._lock:
+            self._pairing_codes = {
+                k: v
+                for k, v in self._pairing_codes.items()
+                if v["expires_at"] > now and v["failed_attempts"] < 5
+            }
+            matched_id: Optional[str] = None
+            for pid, entry in self._pairing_codes.items():
+                if hmac.compare_digest(normalized, entry["normalized_code"]):
+                    matched_id = pid
+            if matched_id is not None:
+                entry = self._pairing_codes.pop(matched_id)
+                return {
+                    "worker_url": entry["worker_url"],
+                    "token": self.expected_token,
+                    "token_fingerprint": token_fingerprint(self.expected_token),
+                    "paired": True,
+                }
+            for entry in self._pairing_codes.values():
+                entry["failed_attempts"] += 1
+            self._pairing_codes = {
+                k: v for k, v in self._pairing_codes.items() if v["failed_attempts"] < 5
+            }
+        raise PermissionError("Invalid, expired, or already used pairing code.")
+
+    def rotate_token(self, new_token: Optional[str] = None) -> Dict[str, Any]:
+        candidate = (new_token or "").strip() or f"flk_{secrets.token_urlsafe(24)}"
+        if len(candidate) < 16:
+            raise ValueError("Rotated worker token must be at least 16 characters.")
+        with self._lock:
+            self.expected_token = candidate
+            os.environ["FL_WORKER_TOKEN"] = candidate
+            self._pairing_codes.clear()
+            secret_path = os.path.join(self.storage_dir, ".fl_worker_token")
+            tmp_path = f"{secret_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(candidate)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, secret_path)
+            try:
+                os.chmod(secret_path, 0o600)
+            except OSError:
+                pass
+        return {
+            "token": candidate,
+            "token_fingerprint": token_fingerprint(candidate),
+            "rotated": True,
+        }
 
     def get_active_learned_checkpoint(self) -> Optional[str]:
         records = self.ckpt_mgr.load_registry()
@@ -171,6 +266,7 @@ class WorkerRuntimeState:
         return {
             "status": "ok",
             "engine": "FL-Vision Engine 1.0 (Unified Long-Context & FL-Cinema)",
+            "token_fingerprint": token_fingerprint(self.expected_token),
             "capabilities": caps.to_dict(),
             "trained_models": records,
             "learned_model_ready": self.get_active_learned_checkpoint() is not None,
@@ -925,11 +1021,29 @@ def create_stdlib_server(host: str, port: int, state: WorkerRuntimeState) -> Thr
                 self._send_json(400, {"detail": str(err)})
 
         def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/api/v1/pairing/exchange":
+                ip = self.client_address[0] if self.client_address else "unknown"
+                if not state.limiter.allow(ip):
+                    self._send_json(429, {"detail": "Rate limit exceeded"})
+                    return
+                try:
+                    body = self._read_json()
+                    res = state.exchange_pairing_code(str(body.get("pairing_code", "")))
+                    self._send_json(200, res)
+                except PermissionError as err:
+                    self._send_json(401, {"detail": str(err)})
+                except ValueError as err:
+                    self._send_json(400, {"detail": str(err)})
+                return
+
             if not self._authorize():
                 return
-            path = self.path.split("?", 1)[0]
             try:
-                if path == "/api/v1/proof":
+                if path == "/api/v1/auth/rotate":
+                    body = self._read_json() if int(self.headers.get("Content-Length", "0") or "0") > 0 else {}
+                    self._send_json(200, state.rotate_token(body.get("new_token")))
+                elif path == "/api/v1/proof":
                     body = self._read_json()
                     self._send_json(200, state.run_proof(body))
                 elif path == "/api/v1/generate":
@@ -988,8 +1102,31 @@ def create_app():
         ip = request.client.host if request.client else "unknown"
         if not state.limiter.allow(ip):
             raise HTTPException(status_code=429, detail="Rate limit exceeded")
-        if not verify_bearer_token(authorization, expected_token):
+        if not verify_bearer_token(authorization, state.expected_token):
             raise HTTPException(status_code=401, detail="Unauthorized worker token")
+
+    @app.post("/api/v1/pairing/exchange")
+    async def exchange_pairing(request: Request):
+        ip = request.client.host if request.client else "unknown"
+        if not state.limiter.allow(ip):
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        try:
+            body = await request.json()
+            return state.exchange_pairing_code(str(body.get("pairing_code", "")))
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/auth/rotate")
+    async def rotate_auth(request: Request, authorization: str = Header(default="")):
+        enforce(request, authorization)
+        try:
+            raw_body = await request.body()
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            return state.rotate_token(body.get("new_token"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/v1/health")
     def health(request: Request, authorization: str = Header(default="")):

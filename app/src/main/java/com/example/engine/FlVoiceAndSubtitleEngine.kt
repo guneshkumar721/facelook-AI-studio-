@@ -687,6 +687,29 @@ class FlVoiceAndSubtitleEngine(private val context: Context) {
         } ?: false
     }
 
+    suspend fun computeAcceleratedEnvelopeStats(envelope: FloatArray): Pair<Float, Float> {
+        if (envelope.isEmpty()) return 0f to 0f
+        val chunkCount = min(16, envelope.size)
+        val chunkSize = (envelope.size + chunkCount - 1) / chunkCount
+        val slices = (0 until envelope.size step chunkSize).map { start ->
+            envelope.sliceArray(start until min(envelope.size, start + chunkSize))
+        }
+        val scheduler = com.example.engine.compute.MobileComputeCoordinator.instance?.scheduler
+        val chunkMeans = if (scheduler != null) {
+            scheduler.runCpuParallelMap(slices, "Voice Envelope Parallel RMS") { arr ->
+                if (arr.isEmpty()) 0f else arr.sum() / arr.size.toFloat()
+            }
+        } else {
+            FloatArray(slices.size) { idx ->
+                val arr = slices[idx]
+                if (arr.isEmpty()) 0f else arr.sum() / arr.size.toFloat()
+            }
+        }
+        val avg = if (chunkMeans.isEmpty()) 0f else chunkMeans.sum() / chunkMeans.size.toFloat()
+        val peak = envelope.maxOrNull() ?: 0f
+        return avg to peak
+    }
+
     private fun formatSrtTime(seconds: Double): String {
         val totalMs = (seconds.coerceAtLeast(0.0) * 1000.0).toLong()
         val hours = totalMs / 3_600_000L

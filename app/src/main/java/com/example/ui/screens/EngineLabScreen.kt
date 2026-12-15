@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -46,10 +47,16 @@ import com.example.data.local.TrainingJobEntity
 import com.example.data.model.HardwareCapabilities
 import com.example.data.preferences.StudioSettings
 import com.example.data.remote.WorkerHealthResponse
+import com.example.engine.compute.ComputeExecutionProfile
+import com.example.engine.compute.ComputeTaskTelemetry
+import com.example.engine.compute.CooperativeWorkloadResult
+import com.example.engine.compute.LocalQuantizedModelInfo
+import com.example.engine.compute.ModelInferenceComparisonResult
 import com.example.engine.diagnostic.HardwareBenchmarkReport
 import com.example.ui.components.ColabNotebookDownloadCard
 import com.example.ui.components.GradientSectionBanner
 import com.example.ui.components.HardwareBenchmarkCard
+import com.example.ui.components.MobileComputeDashboardCard
 import com.example.ui.components.StudioBadge
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralError
@@ -76,7 +83,19 @@ fun EngineLabScreen(
     isBenchmarkRunning: Boolean = false,
     benchmarkProgress: String? = null,
     onRunMobileGpuBenchmark: () -> Unit = {},
-    onShowMessage: (String) -> Unit = {}
+    onShowMessage: (String) -> Unit = {},
+    mobileComputeTelemetry: ComputeTaskTelemetry = ComputeTaskTelemetry(),
+    mobileComputeProfile: ComputeExecutionProfile = ComputeExecutionProfile(),
+    localQuantizedModels: List<LocalQuantizedModelInfo> = emptyList(),
+    lastCooperativeResult: CooperativeWorkloadResult? = null,
+    lastInferenceComparison: ModelInferenceComparisonResult? = null,
+    onToggleAutoCompute: (Boolean) -> Unit = {},
+    onToggleSafeMode: (Boolean) -> Unit = {},
+    onRunLocalAiInference: (String) -> Unit = {},
+    onStopMobileComputeTask: () -> Unit = {},
+    onImportLocalModelUri: (android.net.Uri) -> Unit = {},
+    onPairWithCode: (String, String) -> Unit = { _, _ -> },
+    onRotateWorkerToken: () -> Unit = {}
 ) {
     var activeTab by remember { mutableIntStateOf(selectedTab) }
     LaunchedEffect(selectedTab) {
@@ -232,6 +251,7 @@ fun EngineLabScreen(
             2 -> {
                 var workerUrl by remember { mutableStateOf(settings.workerBaseUrl) }
                 var workerToken by remember { mutableStateOf(settings.workerToken) }
+                var pairingCode by remember { mutableStateOf("") }
                 LaunchedEffect(settings.workerBaseUrl, settings.workerToken) {
                     workerUrl = settings.workerBaseUrl
                     workerToken = settings.workerToken
@@ -268,6 +288,24 @@ fun EngineLabScreen(
                     }
 
                     item {
+                        MobileComputeDashboardCard(
+                            telemetry = mobileComputeTelemetry,
+                            profile = mobileComputeProfile,
+                            loadedModels = localQuantizedModels,
+                            lastCooperativeResult = lastCooperativeResult,
+                            lastInferenceComparison = lastInferenceComparison,
+                            isTaskRunning = isBenchmarkRunning,
+                            onToggleAutoCompute = onToggleAutoCompute,
+                            onToggleSafeMode = onToggleSafeMode,
+                            onRunBenchmark = onRunMobileGpuBenchmark,
+                            onRunAiInferenceTest = onRunLocalAiInference,
+                            onStopCurrentTask = onStopMobileComputeTask,
+                            onImportModelUri = onImportLocalModelUri,
+                            modifier = Modifier.widthIn(max = 720.dp)
+                        )
+                    }
+
+                    item {
                         HardwareBenchmarkCard(
                             report = hardwareBenchmarkReport,
                             isBenchmarkRunning = isBenchmarkRunning,
@@ -298,14 +336,38 @@ fun EngineLabScreen(
                                 OutlinedTextField(
                                     value = workerUrl,
                                     onValueChange = { workerUrl = it },
-                                    label = { Text("Worker Base URL (e.g. http://10.0.2.2:8787)") },
+                                    label = { Text("Ngrok Worker URL (https://...ngrok-free.app)") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth().testTag("worker_url_input")
                                 )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedTextField(
+                                        value = pairingCode,
+                                        onValueChange = { pairingCode = it },
+                                        label = { Text("5-Min Pairing Code (from Colab Step 6)") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f).testTag("worker_pairing_code_input")
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val cleanCode = pairingCode.trim()
+                                            onPairWithCode(workerUrl, cleanCode)
+                                            pairingCode = ""
+                                        },
+                                        enabled = !isBusy && workerUrl.isNotBlank() && pairingCode.isNotBlank(),
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("pair_worker_btn")
+                                    ) {
+                                        Text("Pair")
+                                    }
+                                }
                                 OutlinedTextField(
                                     value = workerToken,
                                     onValueChange = { workerToken = it },
-                                    label = { Text("Bearer Token (FL_WORKER_TOKEN)") },
+                                    label = { Text("Saved Bearer Token (Auto-filled via Pair)") },
                                     singleLine = true,
                                     visualTransformation = PasswordVisualTransformation(),
                                     modifier = Modifier.fillMaxWidth().testTag("worker_token_input")
@@ -313,7 +375,7 @@ fun EngineLabScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                     OutlinedButton(
                                         onClick = { onSaveWorkerSettings(workerUrl, workerToken) },
-                                        modifier = Modifier.weight(1f).testTag("save_worker_btn")
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("save_worker_btn")
                                     ) {
                                         Text("Save")
                                     }
@@ -323,7 +385,7 @@ fun EngineLabScreen(
                                             onTestWorkerConnection()
                                         },
                                         enabled = !isBusy,
-                                        modifier = Modifier.weight(1f).testTag("test_worker_btn")
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("test_worker_btn")
                                     ) {
                                         Text("Test Health")
                                     }
@@ -333,6 +395,21 @@ fun EngineLabScreen(
                                         text = "Online: ${workerHealth.capabilities.deviceName} (${workerHealth.capabilities.backend})",
                                         accentColor = EmeraldReady
                                     )
+                                    if (workerHealth.tokenFingerprint.isNotBlank()) {
+                                        Text(
+                                            text = "Auth Fingerprint: ${workerHealth.tokenFingerprint}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CyanPulse,
+                                            modifier = Modifier.testTag("worker_token_fingerprint")
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = onRotateWorkerToken,
+                                        enabled = !isBusy,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("rotate_worker_token_btn")
+                                    ) {
+                                        Text("Rotate Worker Bearer Token")
+                                    }
                                     Text(
                                         text = "Active I2V Backend: ${workerHealth.activeI2vEngine} • Neural GPU I2V: ${if (workerHealth.neuralI2vReady) "READY" else "Unavailable (CPU Prototype Only)"}",
                                         style = MaterialTheme.typography.labelSmall,
@@ -354,7 +431,7 @@ fun EngineLabScreen(
                                     }
                                 } else {
                                     Text(
-                                        text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file Colab notebook below, run it on T4 GPU, and paste the Cloudflare HTTPS URL + Bearer Token above.",
+                                        text = "Photorealistic Live-Action Worker: Not Connected. Download the 1-file Colab notebook below, add NGROK_AUTHTOKEN in Colab Secrets, run on T4 GPU, and tap 1-Tap Auto-Pair (or enter the Ngrok HTTPS URL + Pairing Code above).",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = AmberWarn,
                                         modifier = Modifier.testTag("worker_photoreal_status")

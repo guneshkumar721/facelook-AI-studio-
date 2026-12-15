@@ -30,4 +30,18 @@
     <string name="cd_battery_icon">Battery Status</string>
     <string name="cd_copy_report">Copy Hardware Report</string>
     <string name="cd_share_report">Share Hardware Report</string>
+    <string name="title_mobile_compute_dashboard">Mobile AI Compute Engine</string>
+    <string name="badge_device_native">DEVICE NATIVE</string>
+    <string name="desc_mobile_compute_dashboard">Independent on-device GPU (OpenGL ES) + CPU cooperative compute scheduler, WorkManager background queue, and local INT8/FP16 quantized AI inference runtime.</string>
+    <string name="action_run_compute_benchmark">Run Benchmark</string>
+    <string name="action_run_ai_inference">Run AI Inference Test</string>
+    <string name="action_stop_compute_task">Stop Current Task</string>
+    <string name="action_import_local_model">Import Local Model (.flq / .json)</string>
+    <string name="label_auto_compute">Enable Automatic Compute</string>
+    <string name="desc_auto_compute">Automatically balance workloads between OpenGL ES GPU and multi-core CPU</string>
+    <string name="label_safe_mode">Safe Mode</string>
+    <string name="desc_safe_mode">Single-thread CPU cap &amp; conservative memory budget to keep phone cool</string>
+    <string name="cd_compute_dashboard_icon">Mobile Compute Engine Icon</string>
+    <string name="cd_import_model_icon">Import Quantized Model</string>
+    <string name="cd_stop_compute_icon">Stop Compute Task</string>
 </resources>

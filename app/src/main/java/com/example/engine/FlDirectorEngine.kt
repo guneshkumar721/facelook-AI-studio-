@@ -1236,4 +1236,11 @@ object FlDirectorEngine {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
+
+    fun computeBeatIntensityVector(actionSummary: String, dialogueText: String): FloatArray {
+        val vec = com.example.engine.compute.MobileComputeCoordinator.inferSceneFeatureScore("$actionSummary $dialogueText")
+        if (vec != null && vec.isNotEmpty()) return vec
+        val intensity = ((actionSummary.length + dialogueText.length) / 240f).coerceIn(0.25f, 0.95f)
+        return floatArrayOf(intensity, 0.6f, 0.5f, 0.5f)
+    }
 }

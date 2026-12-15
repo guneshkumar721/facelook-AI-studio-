@@ -4,6 +4,7 @@ import com.example.data.local.SceneEntity
 import com.example.data.model.CameraMotionPreset
 import com.example.data.model.SceneStatus
 import com.example.data.model.VoiceLanguage
+import com.example.engine.compute.MobileComputeCoordinator
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -14,6 +15,33 @@ import kotlin.math.min
  * and decomposes up to 180-minute (3-hour) films into temporally anchored SceneEntity records.
  */
 class FlSceneIntelligence {
+
+    data class MobileComputeSceneProfile(
+        val energyScore: Float,
+        val pacingScore: Float,
+        val visualDensityScore: Float,
+        val usedMobileAiRuntime: Boolean
+    )
+
+    fun analyzeSceneProfileWithMobileCompute(prompt: String): MobileComputeSceneProfile {
+        val vec = MobileComputeCoordinator.inferSceneFeatureScore(prompt)
+        return if (vec != null && vec.size >= 3) {
+            MobileComputeSceneProfile(
+                energyScore = vec[0].coerceIn(0f, 1f),
+                pacingScore = vec[1].coerceIn(0f, 1f),
+                visualDensityScore = vec[2].coerceIn(0f, 1f),
+                usedMobileAiRuntime = true
+            )
+        } else {
+            val words = prompt.split(Regex("\\s+")).count { it.isNotBlank() }.coerceAtLeast(1)
+            MobileComputeSceneProfile(
+                energyScore = (words / 30f).coerceIn(0.2f, 0.9f),
+                pacingScore = 0.55f,
+                visualDensityScore = 0.5f,
+                usedMobileAiRuntime = false
+            )
+        }
+    }
 
     fun buildCharacterBible(
         prompt: String,

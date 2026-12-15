@@ -244,7 +244,11 @@ class PhotorealisticCinemaGateTests(unittest.TestCase):
         self.assertIn("nvidia-smi", joined_src)
         self.assertIn("ENGINE_TAR_GZ_B64", joined_src)
         self.assertIn("run_colab_proof_gate", joined_src)
-        self.assertIn("launch_cloudflared_tunnel", joined_src)
+        self.assertIn("launch_ngrok_tunnel", joined_src)
+        self.assertIn("NGROK_AUTHTOKEN", joined_src)
+        self.assertNotIn("launch_cloudflared_tunnel", joined_src)
+        self.assertNotIn("trycloudflare", joined_src)
+        self.assertNotIn("cloudflared", joined_src)
 
         # Verify embedded base64 tarball actually extracts fl_vision & colab launcher cleanly
         import base64

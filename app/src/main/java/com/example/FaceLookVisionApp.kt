@@ -8,11 +8,14 @@ import com.example.engine.FlRenderEngine
 import com.example.engine.FlSceneIntelligence
 import com.example.engine.FlVisionCore
 import com.example.engine.FlVoiceAndSubtitleEngine
+import com.example.engine.compute.MobileComputeEngine
 
 class FaceLookVisionApp : Application() {
     lateinit var database: FaceLookDatabase
         private set
     lateinit var settingsRepository: StudioSettingsRepository
+        private set
+    lateinit var mobileComputeEngine: MobileComputeEngine
         private set
     lateinit var visionCore: FlVisionCore
         private set
@@ -29,6 +32,9 @@ class FaceLookVisionApp : Application() {
         super.onCreate()
         database = FaceLookDatabase.getInstance(this)
         settingsRepository = StudioSettingsRepository(this)
+        mobileComputeEngine = MobileComputeEngine(this, settingsRepository).apply {
+            initializeAtStartupAsync()
+        }
         visionCore = FlVisionCore(this)
         sceneIntelligence = FlSceneIntelligence()
         voiceEngine = FlVoiceAndSubtitleEngine(this)

@@ -95,6 +95,7 @@ class VisionRepository(
         val projectId = "fl_${UUID.randomUUID().toString().take(8)}"
         val projectTitle = title.ifBlank { "FaceLook Film ${projectId.takeLast(4)}" }
         val resolvedMinutes = sceneIntelligence.resolveRequestedTargetMinutes(prompt, targetMinutes, projectTitle)
+        val aiSceneProfile = sceneIntelligence.analyzeSceneProfileWithMobileCompute(prompt)
         val now = System.currentTimeMillis()
         val (screenplay, scenes) = sceneIntelligence.directAndDecomposeStoryboard(
             projectId = projectId,
@@ -143,10 +144,10 @@ class VisionRepository(
         logJob(
             projectId = projectId,
             jobType = "storyboard",
-            computeTarget = "FL-Director + FL-Scene Intelligence",
+            computeTarget = if (aiSceneProfile.usedMobileAiRuntime) "FL-Director + Mobile AI Quantized Runtime" else "FL-Director + FL-Scene Intelligence",
             status = "completed",
             progress = 1f,
-            message = "Directed ${screenplay.cast.size} cast & ${scenes.size} scenes (${resolvedMinutes}m @ ${sceneDurationSec}s/scene, ${screenplay.genre})"
+            message = "Directed ${screenplay.cast.size} cast & ${scenes.size} scenes (${resolvedMinutes}m @ ${sceneDurationSec}s/scene, ${screenplay.genre}, energy=${String.format("%.2f", aiSceneProfile.energyScore)})"
         )
         projectId
     }
@@ -1065,14 +1066,79 @@ class VisionRepository(
         db.projectDao().deleteProject(projectId)
     }
 
+    fun normalizeWorkerBaseUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        val withScheme = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> {
+                val hostPart = trimmed.substring(7)
+                if (hostPart.contains(".ngrok", ignoreCase = true)) {
+                    "https://$hostPart"
+                } else {
+                    "http://$hostPart"
+                }
+            }
+            trimmed.startsWith("localhost", ignoreCase = true) ||
+                trimmed.startsWith("127.0.0.1") ||
+                trimmed.startsWith("10.0.2.2") -> "http://$trimmed"
+            else -> "https://$trimmed"
+        }
+        return withScheme.trimEnd('/')
+    }
+
     suspend fun testWorkerHealth(): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
         val current = settings.settingsFlow.first()
-        if (current.workerBaseUrl.isBlank()) {
+        val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
+        if (baseUrl.isBlank()) {
             return@withContext Result.failure(IllegalStateException("Enter your Self-Hosted FL-Vision Worker URL first."))
         }
+        if (current.workerToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Pair with Colab Pairing Code or enter your Bearer Token first."))
+        }
         runCatching {
-            val api = FlWorkerApi.create(current.workerBaseUrl)
+            val api = FlWorkerApi.create(baseUrl)
             api.getHealth("Bearer ${current.workerToken}")
+        }
+    }
+
+    suspend fun pairWorkerWithCode(rawUrl: String, pairingCode: String): Result<WorkerHealthResponse> = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeWorkerBaseUrl(rawUrl)
+        val cleanCode = pairingCode.trim()
+        if (baseUrl.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter the Ngrok Worker Base URL first."))
+        }
+        if (cleanCode.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter the 5-minute Pairing Code shown in Colab Step 6."))
+        }
+        runCatching {
+            val api = FlWorkerApi.create(baseUrl)
+            val exchanged = api.exchangePairingCode(
+                com.example.data.remote.WorkerPairingExchangeRequest(pairingCode = cleanCode)
+            )
+            check(exchanged.paired && exchanged.token.isNotBlank()) {
+                "Worker rejected pairing code."
+            }
+            val resolvedUrl = normalizeWorkerBaseUrl(exchanged.workerUrl).ifBlank { baseUrl }
+            settings.updateWorkerConfig(resolvedUrl, exchanged.token)
+            FlWorkerApi.create(resolvedUrl).getHealth("Bearer ${exchanged.token}")
+        }
+    }
+
+    suspend fun rotateWorkerToken(): Result<String> = withContext(Dispatchers.IO) {
+        val current = settings.settingsFlow.first()
+        val baseUrl = normalizeWorkerBaseUrl(current.workerBaseUrl)
+        if (baseUrl.isBlank() || current.workerToken.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Connect and pair with a worker before rotating its token."))
+        }
+        runCatching {
+            val api = FlWorkerApi.create(baseUrl)
+            val rotated = api.rotateWorkerToken("Bearer ${current.workerToken}")
+            check(rotated.rotated && rotated.token.isNotBlank()) {
+                "Worker did not return a rotated token."
+            }
+            settings.updateWorkerConfig(baseUrl, rotated.token)
+            rotated.tokenFingerprint
         }
     }
 
@@ -1428,8 +1494,11 @@ class VisionRepository(
         db.trainingJobDao().upsertTrainingJob(job)
     }
 
-    suspend fun updateWorkerSettings(url: String, token: String) = settings.updateWorkerConfig(url, token)
+    suspend fun updateWorkerSettings(url: String, token: String) =
+        settings.updateWorkerConfig(normalizeWorkerBaseUrl(url), token.trim())
     suspend fun setDarkTheme(enabled: Boolean) = settings.setDarkTheme(enabled)
+    suspend fun setAutoComputeEnabled(enabled: Boolean) = settings.setAutoComputeEnabled(enabled)
+    suspend fun setSafeModeEnabled(enabled: Boolean) = settings.setSafeModeEnabled(enabled)
 
     private fun readReferenceImageBase64(uriStr: String?): String? {
         if (uriStr.isNullOrBlank()) return null

@@ -50,6 +50,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.PendingWorkerPairing
 import com.example.data.model.ProjectMode
 import com.example.ui.screens.CreateStudioScreen
 import com.example.ui.screens.DashboardScreen
@@ -78,7 +79,11 @@ enum class StudioDestination(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
+fun FaceLookStudioRoot(
+    viewModel: StudioViewModel = viewModel(),
+    pendingWorkerPairing: PendingWorkerPairing? = null,
+    onConsumePendingPairing: () -> Unit = {}
+) {
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val jobs by viewModel.recentJobs.collectAsStateWithLifecycle()
     val models by viewModel.models.collectAsStateWithLifecycle()
@@ -97,6 +102,11 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
     val hardwareBenchmarkReport by viewModel.hardwareBenchmarkReport.collectAsStateWithLifecycle()
     val benchmarkProgress by viewModel.benchmarkProgress.collectAsStateWithLifecycle()
     val isBenchmarkRunning by viewModel.isBenchmarkRunning.collectAsStateWithLifecycle()
+    val mobileComputeTelemetry by viewModel.mobileComputeTelemetry.collectAsStateWithLifecycle()
+    val mobileComputeProfile by viewModel.mobileComputeProfile.collectAsStateWithLifecycle()
+    val localQuantizedModels by viewModel.localQuantizedModels.collectAsStateWithLifecycle()
+    val lastCooperativeResult by viewModel.lastCooperativeResult.collectAsStateWithLifecycle()
+    val lastInferenceComparison by viewModel.lastInferenceComparison.collectAsStateWithLifecycle()
 
     var draftMode by rememberSaveable { mutableStateOf(ProjectMode.TEXT_TO_VIDEO) }
     var draftMinutes by rememberSaveable { mutableIntStateOf(1) }
@@ -112,6 +122,19 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
     LaunchedEffect(currentRoute) {
         if (!isOnVideoPlayer && isPlayerFullscreen) {
             isPlayerFullscreen = false
+        }
+    }
+
+    LaunchedEffect(pendingWorkerPairing) {
+        pendingWorkerPairing?.let { pair ->
+            engineTabIndex = 2
+            navController.navigate(StudioDestination.ENGINE.route) {
+                popUpTo(StudioDestination.DASHBOARD.route) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+            viewModel.pairWorkerWithCode(pair.workerUrl, pair.pairingCode)
+            onConsumePendingPairing()
         }
     }
 
@@ -328,6 +351,8 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 onQueueTrainingJob = { ds, samples, ep -> viewModel.queueTrainingJob(ds, samples, ep) },
                                 onSaveWorkerSettings = { url, tok -> viewModel.saveWorkerSettings(url, tok) },
                                 onTestWorkerConnection = { viewModel.testWorkerConnection() },
+                                onPairWithCode = { url, code -> viewModel.pairWorkerWithCode(url, code) },
+                                onRotateWorkerToken = { viewModel.rotateWorkerToken() },
                                 onRefreshHardware = { viewModel.refreshTelemetry() },
                                 onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                 selectedTab = engineTabIndex,
@@ -336,7 +361,17 @@ fun FaceLookStudioRoot(viewModel: StudioViewModel = viewModel()) {
                                 isBenchmarkRunning = isBenchmarkRunning,
                                 benchmarkProgress = benchmarkProgress,
                                 onRunMobileGpuBenchmark = { viewModel.runMobileGpuBenchmark() },
-                                onShowMessage = { viewModel.showMessage(it) }
+                                onShowMessage = { viewModel.showMessage(it) },
+                                mobileComputeTelemetry = mobileComputeTelemetry,
+                                mobileComputeProfile = mobileComputeProfile,
+                                localQuantizedModels = localQuantizedModels,
+                                lastCooperativeResult = lastCooperativeResult,
+                                lastInferenceComparison = lastInferenceComparison,
+                                onToggleAutoCompute = { viewModel.setAutoComputeEnabled(it) },
+                                onToggleSafeMode = { viewModel.setSafeModeEnabled(it) },
+                                onRunLocalAiInference = { modelId -> viewModel.runLocalAiInferenceTest(modelId) },
+                                onStopMobileComputeTask = { viewModel.stopMobileComputeTask() },
+                                onImportLocalModelUri = { uri -> viewModel.importLocalQuantizedModel(uri) }
                             )
                         }
                         composable(StudioDestination.LIBRARY.route) {

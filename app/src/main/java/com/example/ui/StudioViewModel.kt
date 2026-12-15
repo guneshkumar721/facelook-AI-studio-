@@ -109,6 +109,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _isBenchmarkRunning = MutableStateFlow(false)
     val isBenchmarkRunning: StateFlow<Boolean> = _isBenchmarkRunning.asStateFlow()
 
+    val mobileComputeTelemetry = app.mobileComputeEngine.telemetry
+    val mobileComputeProfile = app.mobileComputeEngine.profile
+    val localQuantizedModels = app.mobileComputeEngine.loadedModels
+    val lastCooperativeResult = app.mobileComputeEngine.lastCooperativeResult
+    val lastInferenceComparison = app.mobileComputeEngine.lastInferenceComparison
+
     private val pauseRequested = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private var activeSynthJob: Job? = null
@@ -117,6 +123,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             repo.ensureSeededModels()
             repo.recoverInterruptedProjects()
+            val saved = repo.studioSettings.firstOrNull()
+            if (saved != null && saved.workerBaseUrl.isNotBlank() && saved.workerToken.isNotBlank()) {
+                repo.testWorkerHealth().onSuccess { health ->
+                    _workerHealth.value = health
+                }
+            }
         }
     }
 
@@ -156,30 +168,92 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun runMobileGpuBenchmark() {
         if (_isBenchmarkRunning.value) return
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             _isBenchmarkRunning.value = true
-            _benchmarkProgress.value = "Starting safe hardware diagnostic..."
+            _benchmarkProgress.value = "Starting safe hardware diagnostic & cooperative compute..."
             try {
-                val report = withContext(Dispatchers.Default) {
-                    MobileGpuBenchmarkRunner.runControlledSuite(
-                        context = app,
-                        onStageProgress = { msg -> _benchmarkProgress.value = msg }
-                    )
-                }
+                val (report, coopResult) = app.mobileComputeEngine.runCooperativeBenchmarkSuite(
+                    onStageProgress = { msg -> _benchmarkProgress.value = msg }
+                )
                 _hardwareBenchmarkReport.value = report
                 _hardwareCaps.value = repo.probeHardware()
                 _statusBanner.value = if (report.abortedForThermalSafety) {
                     report.abortReason ?: "Benchmark stopped for thermal safety."
                 } else {
-                    "Hardware Benchmark finished in ${report.totalDurationMs} ms (${report.initialSnapshot.gpu.renderer})."
+                    "Benchmark finished in ${report.totalDurationMs} ms • Compute: ${coopResult.usedBackend.displayName} (${String.format("%.2f", coopResult.megaPixelsPerSec)} MPix/s)."
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "runMobileGpuBenchmark failed", t)
-                _statusBanner.value = "Benchmark failed: ${t.message ?: t::class.java.simpleName}"
+                if (t is kotlinx.coroutines.CancellationException) {
+                    _statusBanner.value = "Benchmark stopped cleanly."
+                } else {
+                    Log.e(TAG, "runMobileGpuBenchmark failed", t)
+                    _statusBanner.value = "Benchmark failed: ${t.message ?: t::class.java.simpleName}"
+                }
             } finally {
                 _benchmarkProgress.value = null
                 _isBenchmarkRunning.value = false
             }
+        }
+        app.mobileComputeEngine.trackJob(job)
+    }
+
+    fun runLocalAiInferenceTest(modelId: String = "fl-micronet-int8") {
+        if (_isBenchmarkRunning.value) return
+        val job = viewModelScope.launch {
+            _isBenchmarkRunning.value = true
+            _benchmarkProgress.value = "Running quantized local AI inference test..."
+            try {
+                val res = app.mobileComputeEngine.runLocalAiInferenceTest(modelId = modelId)
+                _statusBanner.value = res.verdict
+            } catch (t: Throwable) {
+                if (t is kotlinx.coroutines.CancellationException) {
+                    _statusBanner.value = "AI inference stopped cleanly."
+                } else {
+                    Log.e(TAG, "runLocalAiInferenceTest failed", t)
+                    _statusBanner.value = "AI inference failed: ${t.message ?: t::class.java.simpleName}"
+                }
+            } finally {
+                _benchmarkProgress.value = null
+                _isBenchmarkRunning.value = false
+            }
+        }
+        app.mobileComputeEngine.trackJob(job)
+    }
+
+    fun setAutoComputeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setAutoComputeEnabled(enabled)
+            val safeMode = settings.value.safeModeEnabled
+            val updated = app.mobileComputeEngine.applySettingsChange(enabled, safeMode)
+            _statusBanner.value = updated.selectionReason
+        }
+    }
+
+    fun setSafeModeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repo.setSafeModeEnabled(enabled)
+            val autoCompute = settings.value.autoComputeEnabled
+            val updated = app.mobileComputeEngine.applySettingsChange(autoCompute, enabled)
+            _statusBanner.value = updated.selectionReason
+        }
+    }
+
+    fun stopMobileComputeTask() {
+        app.mobileComputeEngine.stopCurrentTask()
+        _isBenchmarkRunning.value = false
+        _benchmarkProgress.value = null
+        _statusBanner.value = "Mobile compute task stopped safely."
+    }
+
+    fun importLocalQuantizedModel(uri: android.net.Uri) {
+        viewModelScope.launch {
+            app.mobileComputeEngine.importLocalModel(uri)
+                .onSuccess { info ->
+                    _statusBanner.value = "Imported ${info.name} (${info.quantization.label}, ${info.parameterCount} params)."
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Unable to import local model."
+                }
         }
     }
 
@@ -469,12 +543,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val res = repo.testWorkerHealth()
             res.onSuccess { health ->
                 _workerHealth.value = health
-                val modelTag = if (health.learnedModelReady) "Learned AI Ready" else "Untrained Worker"
+                val modelTag = if (health.learnedModelReady || health.photorealisticReady) "GPU AI Ready" else "Untrained Worker"
                 _statusBanner.value = "Connected: ${health.engine} ($modelTag)"
             }.onFailure { err ->
                 _workerHealth.value = null
                 _statusBanner.value = "Worker unreachable: ${err.message}"
             }
+            _isBusy.value = false
+        }
+    }
+
+    fun pairWorkerWithCode(rawUrl: String, pairingCode: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.pairWorkerWithCode(rawUrl, pairingCode)
+                .onSuccess { health ->
+                    _workerHealth.value = health
+                    _statusBanner.value = "Paired & Connected: ${health.capabilities.deviceName} (${health.tokenFingerprint})"
+                }
+                .onFailure { err ->
+                    _workerHealth.value = null
+                    _statusBanner.value = "Pairing failed: ${err.message}"
+                }
+            _isBusy.value = false
+        }
+    }
+
+    fun rotateWorkerToken() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.rotateWorkerToken()
+                .onSuccess { fingerprint ->
+                    repo.testWorkerHealth().onSuccess { health -> _workerHealth.value = health }
+                    _statusBanner.value = "Worker token rotated ($fingerprint). Old tokens invalidated."
+                }
+                .onFailure { err ->
+                    _statusBanner.value = "Token rotation failed: ${err.message}"
+                }
             _isBusy.value = false
         }
     }

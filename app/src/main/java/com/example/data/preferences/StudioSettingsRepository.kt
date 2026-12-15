@@ -15,7 +15,9 @@ data class StudioSettings(
     val workerBaseUrl: String = "",
     val workerToken: String = "",
     val preferredComputeAdapter: ComputeAdapterType = ComputeAdapterType.ON_DEVICE_TINY,
-    val darkTheme: Boolean = true
+    val darkTheme: Boolean = true,
+    val autoComputeEnabled: Boolean = true,
+    val safeModeEnabled: Boolean = false
 )
 
 class StudioSettingsRepository(private val context: Context) {
@@ -24,6 +26,8 @@ class StudioSettingsRepository(private val context: Context) {
         val WORKER_TOKEN = stringPreferencesKey("worker_token")
         val COMPUTE_ADAPTER = stringPreferencesKey("compute_adapter")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
+        val AUTO_COMPUTE_ENABLED = booleanPreferencesKey("auto_compute_enabled")
+        val SAFE_MODE_ENABLED = booleanPreferencesKey("safe_mode_enabled")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -33,7 +37,9 @@ class StudioSettingsRepository(private val context: Context) {
             preferredComputeAdapter = ComputeAdapterType.fromId(
                 prefs[Keys.COMPUTE_ADAPTER] ?: ComputeAdapterType.ON_DEVICE_TINY.id
             ),
-            darkTheme = prefs[Keys.DARK_THEME] ?: true
+            darkTheme = prefs[Keys.DARK_THEME] ?: true,
+            autoComputeEnabled = prefs[Keys.AUTO_COMPUTE_ENABLED] ?: true,
+            safeModeEnabled = prefs[Keys.SAFE_MODE_ENABLED] ?: false
         )
     }
 
@@ -53,6 +59,18 @@ class StudioSettingsRepository(private val context: Context) {
     suspend fun setDarkTheme(enabled: Boolean) {
         context.studioDataStore.edit { prefs ->
             prefs[Keys.DARK_THEME] = enabled
+        }
+    }
+
+    suspend fun setAutoComputeEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.AUTO_COMPUTE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setSafeModeEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SAFE_MODE_ENABLED] = enabled
         }
     }
 }

@@ -180,6 +180,14 @@ class FlRenderEngine(private val context: Context) {
         }
 
         latestTailBitmap?.let { tail ->
+            runCatching {
+                val engine = com.example.engine.compute.MobileComputeCoordinator.instance
+                if (engine != null && engine.profile.value.autoComputeEnabled && !engine.profile.value.safeModeEnabled) {
+                    kotlinx.coroutines.runBlocking {
+                        engine.enhanceFrameCooperativelyIfEnabled(tail)
+                    }
+                }
+            }
             if (onTailFrameReady != null) {
                 onTailFrameReady(tail)
             } else {
